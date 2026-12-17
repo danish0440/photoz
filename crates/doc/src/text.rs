@@ -13,7 +13,7 @@ use photoz_color::Color;
 use serde::{Deserialize, Serialize};
 
 /// Kerning mode (Photoshop: Metrics, Optical, 0).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub enum Kerning {
     /// Font kerning (`kern` feature).
     #[default]
@@ -24,7 +24,35 @@ pub enum Kerning {
     Off,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Which digits the text's 0–9 are drawn with. The stored text keeps the digits as typed, so a
+/// search, a copy and a PSD keep them; only the drawn glyphs change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, craft_ui_macros::PlainData)]
+pub enum Digits {
+    /// As typed.
+    #[default]
+    AsTyped,
+    /// Western digits (0–9), also for digits typed in an Indic or the Arabic script.
+    Western,
+    /// The digits of the Indic script of the last letter before them in the paragraph; Western
+    /// after a letter of any other script, or with none before, except that Arabic-Indic and
+    /// Persian digits stay as typed there.
+    Contextual,
+    Devanagari,
+    Bengali,
+    Gurmukhi,
+    Gujarati,
+    Odia,
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
+    /// Arabic-Indic digits (U+0660–U+0669), as Arabic text uses.
+    ArabicIndic,
+    /// Extended Arabic-Indic digits (U+06F0–U+06F9), as Persian and Urdu text use.
+    Persian,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub enum Caps {
     #[default]
     Normal,
@@ -34,7 +62,7 @@ pub enum Caps {
 
 /// Superscript / subscript (Photoshop's `FontBaseline`). The run is drawn smaller and raised or
 /// lowered; `size_pt` and `baseline_shift_pt` keep their own values.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub enum FontBaseline {
     #[default]
     Normal,
@@ -43,21 +71,21 @@ pub enum FontBaseline {
 }
 
 /// An OpenType feature setting, e.g. `{ tag: "ss01", value: 1 }`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub struct FontFeature {
     pub tag: String,
     pub value: u16,
 }
 
 /// A variable-font axis setting, e.g. `{ axis: "wght", value: 650.0 }`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub struct FontVariation {
     pub axis: String,
     pub value: f32,
 }
 
 /// Character style (Photoshop's Character panel).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 #[serde(default)]
 pub struct CharStyle {
     /// Family name ("Inter"). Empty = the default family.
@@ -101,6 +129,13 @@ pub struct CharStyle {
     pub variations: Vec<FontVariation>,
     /// BCP-47 language tag (affects shaping and line breaking).
     pub language: Option<String>,
+    /// Digit style: which script's digits 0–9 are drawn with.
+    pub digits: Digits,
+    /// Vertical type: roman text (Latin, digits) runs rotated 90° clockwise along the column
+    /// (PSD `BaselineDirection` 2) instead of standing upright one character per em
+    /// (`BaselineDirection` 1, what Photoshop's Vertical Type tool sets, #9470). CJK text stands
+    /// upright either way.
+    pub rotate_roman: bool,
     /// Applied character style (id in [`crate::TextStyles`]); `None` = "None". Attributes above
     /// stay fully resolved; differences from the style are local overrides.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,19 +170,21 @@ impl Default for CharStyle {
             features: Vec::new(),
             variations: Vec::new(),
             language: None,
+            digits: Digits::AsTyped,
+            rotate_roman: false,
             style_sheet: None,
         }
     }
 }
 
 /// A character style applied to `len` UTF-8 bytes.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub struct TextRun {
     pub len: usize,
     pub style: CharStyle,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub enum TextAlign {
     #[default]
     Left,
@@ -169,7 +206,7 @@ impl TextAlign {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub enum TextDirection {
     /// From the first strong character (Unicode bidi rules).
     #[default]
@@ -179,7 +216,7 @@ pub enum TextDirection {
 }
 
 /// Paragraph style (Photoshop's Paragraph panel).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 #[serde(default)]
 pub struct ParagraphStyle {
     pub align: TextAlign,
@@ -215,15 +252,16 @@ impl Default for ParagraphStyle {
 }
 
 /// A paragraph style applied to `len` UTF-8 bytes (whole paragraphs, including the break).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub struct ParagraphRun {
     pub len: usize,
     pub style: ParagraphStyle,
 }
 
 /// Point text grows from its anchor (text-space origin = first baseline at the anchor);
-/// paragraph (box) text wraps inside a rectangle; path text runs along a curve.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// paragraph (box) text wraps inside a rectangle; path text runs along a curve; area text
+/// wraps inside a closed path.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub enum TextShape {
     #[default]
     Point,
@@ -233,10 +271,25 @@ pub enum TextShape {
     /// (text-space pixels, before the layer transform) by arc length and turned to follow the
     /// curve. `start` is the arc-length offset (px) of the text origin along the path; `flip`
     /// puts the text on the other side of the path.
-    Path { path: super::vector::Subpath, start: f32, flip: bool },
+    Path {
+        path: super::vector::Subpath,
+        start: f32,
+        /// Unwrapped arc-length end offset in text-space pixels, measured in the current
+        /// travel direction (`flip` reverses that direction). It may exceed the path length
+        /// on closed paths: for a 100 px loop, start 80 and end 120 cross the seam by 20 px.
+        /// End equal to start is empty; start plus the path length permits one full lap.
+        /// `None` preserves legacy unbounded clipping and alignment around the start anchor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<f32>,
+        flip: bool,
+    },
+    /// Area type: paragraph text that wraps inside the closed subpaths of `path` (text-space
+    /// pixels, before the layer transform), combined with their path operations and fill rule.
+    /// Text that doesn't fit is hidden, as in a text box.
+    Area { path: super::vector::Path },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub enum Orientation {
     #[default]
     Horizontal,
@@ -244,7 +297,7 @@ pub enum Orientation {
     Vertical,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub enum AntiAlias {
     None,
     Sharp,
@@ -261,7 +314,7 @@ pub enum AntiAlias {
 
 /// Warp text settings (Photoshop `warp` descriptor), applied to the glyph outlines by
 /// `photoz-text` (see its `warp` module) and round-tripped through PSD.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub struct TextWarp {
     /// `warpNone`, `warpArc`, `warpFlag`, …
     pub style: String,
@@ -273,8 +326,101 @@ pub struct TextWarp {
     pub horizontal: bool,
 }
 
+/// How Dynamic Text lays the type out: Block fits it to its box; Circle, Arch and Bow set it on
+/// a full circle, an upper half circle and a lower half circle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, craft_ui_macros::PlainData)]
+pub enum DynamicLayout {
+    #[default]
+    Block,
+    Circle,
+    Arch,
+    Bow,
+}
+
+impl DynamicLayout {
+    /// Whether the type runs along a circle (Circle, Arch, Bow) rather than filling a box.
+    pub fn is_path(self) -> bool {
+        self != Self::Block
+    }
+}
+
+/// Where Circle, Arch and Bow type sits against its circle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, craft_ui_macros::PlainData)]
+pub enum DynamicPosition {
+    /// On top of the circle (the Circle and Arch default).
+    #[default]
+    Above,
+    /// Centered on the circle.
+    Centered,
+    /// Below the circle (the Bow default).
+    Below,
+}
+
+/// Dynamic Text settings of a type layer, as a PSD stores them in its type descriptor. The
+/// spacings are the fractions the file holds (1 = 100 %), so they survive a save unchanged.
+/// Nothing lays Circle, Arch or Bow type out yet: a layer keeps the pixels its file has until
+/// it is edited, and one the file has no pixels for is drawn as ordinary type.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, craft_ui_macros::PlainData)]
+#[serde(default)]
+pub struct DynamicText {
+    pub layout: DynamicLayout,
+    /// Block word spacing; 1 is the font's own word space.
+    pub word_spacing: f32,
+    /// Block line spacing.
+    pub line_spacing: f32,
+    /// Circle, Arch and Bow: where the type sits against the circle.
+    pub position: DynamicPosition,
+    /// Circle, Arch and Bow: the type runs counterclockwise.
+    pub reverse: bool,
+}
+
+impl Default for DynamicText {
+    fn default() -> Self {
+        Self::new(DynamicLayout::Block)
+    }
+}
+
+impl DynamicText {
+    pub const WORD_SPACING_MIN: f32 = 0.0;
+    pub const WORD_SPACING_MAX: f32 = 3.0;
+    pub const LINE_SPACING_MIN: f32 = -0.5;
+    pub const LINE_SPACING_MAX: f32 = 2.0;
+
+    /// `layout` with the settings a new conversion gets: 100 % word spacing, 25 % line spacing,
+    /// clockwise, above the circle (below for Bow).
+    pub fn new(layout: DynamicLayout) -> Self {
+        let position = if layout == DynamicLayout::Bow { DynamicPosition::Below } else { DynamicPosition::Above };
+        Self { layout, word_spacing: 1.0, line_spacing: 0.25, position, reverse: false }
+    }
+
+    /// These settings with only the ones `layout` uses: the spacings of Block, the position and
+    /// direction of Circle, Arch and Bow (the others at their [`Self::new`] values), and the
+    /// spacings in range (a non-finite one at its default).
+    pub fn normalized(self) -> Self {
+        let base = Self::new(self.layout);
+        if self.layout.is_path() {
+            return Self { position: self.position, reverse: self.reverse, ..base };
+        }
+        let clean = |v: f32, default: f32, min: f32, max: f32| if v.is_finite() { v.clamp(min, max) } else { default };
+        Self {
+            word_spacing: clean(self.word_spacing, base.word_spacing, Self::WORD_SPACING_MIN, Self::WORD_SPACING_MAX),
+            line_spacing: clean(self.line_spacing, base.line_spacing, Self::LINE_SPACING_MIN, Self::LINE_SPACING_MAX),
+            ..base
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// Ensures `TextShape::Path` serializes backward-compatibly without an `"end"` field when `end` is `None`.
+    #[test]
+    fn path_end_is_backward_compatible() {
+        let shape = super::TextShape::Path { path: Default::default(), start: 2.0, end: None, flip: false };
+        let value = serde_json::to_value(&shape).unwrap();
+        assert!(value.get("Path").unwrap().get("end").is_none());
+        assert_eq!(serde_json::from_value::<super::TextShape>(value).unwrap(), shape);
+    }
+
     use super::*;
     use crate::TextLayer;
 
