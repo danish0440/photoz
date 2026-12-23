@@ -8,34 +8,51 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::corpus_pins::{
-    self, AG_PSD_COMMIT, HEIC_RS_COMMIT, OPENEXR_COMMIT, PHOTOZ_CORPUS_COMMIT, PILLOW_HEIF_COMMIT, PNGSUITE_SHA256, PNGSUITE_URL, PSD_TOOLS_COMMIT,
+    self, AG_PSD_COMMIT, HEIC_RS_COMMIT, OPENEXR_COMMIT, PHOTOZ_CORPUS_COMMIT, PHOTOZ_CORPUS_GIMP_COMMIT, PILLOW_HEIF_COMMIT, PNGSUITE_SHA256,
+    PNGSUITE_URL, PSD_TOOLS_COMMIT,
 };
-use crate::pinned::{PinnedCorpus, USER_AGENT};
+use crate::pinned::{Entries, PinnedCorpus, USER_AGENT};
 use crate::{cargo, root, run};
 
 /// Crates with corpus tests (behind their `corpus` feature).
-pub const CORPUS_CRATES: &[&str] = &["photoz-psd", "photoz-codecs", "photoz-io", "photoz-engine"];
+pub const CORPUS_CRATES: &[&str] = &["photoz-io", "photoz-engine-vector", "photoz-engine"];
 /// Opt-in corpus crates: fetched and tested only with `test-corpus --pixls`.
 pub const PIXLS_CRATES: &[&str] = &["photoz-raw"];
 
 /// Corpus crates with a `heif` feature: test-corpus enables it so the HEIF corpus tests run.
-const HEIF_CRATES: &[&str] = &["photoz-codecs", "photoz-io"];
+const HEIF_CRATES: &[&str] = &["photoz-io"];
 
-/// Paths whose changes make `test-corpus --changed` run (the file-format and rendering crates).
-const CRITICAL: &[&str] = &[
-    "crates/psd/",
-    "crates/io/",
-    "crates/codecs/",
-    "crates/heif/",
-    "crates/compose/",
-    "crates/gpu/",
-    "crates/text/",
-    "crates/format/",
-    "crates/affinity/",
-    "crates/raw/",
-];
-/// `cargo xtask corpus [--all | --pngsuite | --download | --psd | --psd-tools | --heif | --exr | --pixls | --affinity | --photoshop [--local]] [--update-manifest]`
+/// Paths whose changes make `test-corpus --changed` run (the file-format and rendering crates,
+/// and the engine's `.atn` import and export).
+const CRITICAL: &[&str] =
+    &["crates/io/", "crates/compose/", "crates/gpu/", "crates/text/", "crates/format/", "crates/raw/", "crates/engine-core/src/cmd/atn_cmds/"];
+
+fn is_critical(path: &str) -> bool {
+    path == "crates/engine-core/src/cmd/atn_cmds.rs" || CRITICAL.iter().any(|prefix| path.starts_with(prefix))
+}
+
+/// `cargo xtask corpus [--all | --pngsuite | --download | --psd | --psd-tools | --heif | --exr | --pixls | --affinity | --atn | --photoshop [--local] | --gimp [--local]] [--update-manifest]`
 pub fn cmd(args: &[&str]) -> Result<(), String> {
+    match args {
+        ["--ci-stage-gimp"] => {
+            let corpus = &corpus_pins::GIMP;
+            corpus.fetch(false)?;
+            let destination = crate::target_dir()?.join("gate-gimp-fixtures");
+            return copy_gimp_for_ci(&corpus.dest_dir(), &destination, &corpus.manifest_entries()?, false);
+        }
+        ["--ci-restore-gimp", source] => {
+            let corpus = &corpus_pins::GIMP;
+            return copy_gimp_for_ci(Path::new(source), &corpus.dest_dir(), &corpus.manifest_entries()?, true);
+        }
+        _ => {}
+    }
+    for arg in args {
+        match *arg {
+            "--all" | "--pngsuite" | "--download" | "--psd" | "--psd-tools" | "--heif" | "--pixls" | "--exr" | "--affinity" | "--atn" | "--photoshop"
+            | "--gimp" | "--local" | "--update-manifest" => {}
+            other => return Err(format!("corpus: unknown argument `{other}`")),
+        }
+    }
     let update = args.contains(&"--update-manifest");
     let mut did = false;
     if args.contains(&"--all") {
@@ -69,6 +86,10 @@ pub fn cmd(args: &[&str]) -> Result<(), String> {
         corpus_pins::AFFINITY.fetch(update)?;
         did = true;
     }
+    if args.contains(&"--atn") {
+        corpus_pins::ATN.fetch(update)?;
+        did = true;
+    }
     if args.contains(&"--photoshop") {
         if args.contains(&"--local") {
             corpus_pins::PHOTOSHOP.fetch_local(&local_clone()?, update)?;
@@ -77,9 +98,85 @@ pub fn cmd(args: &[&str]) -> Result<(), String> {
         }
         did = true;
     }
+    if args.contains(&"--gimp") {
+        if args.contains(&"--local") {
+            corpus_pins::GIMP.fetch_local(&local_clone()?, update)?;
+        } else {
+            corpus_pins::GIMP.fetch(update)?;
+        }
+        did = true;
+    }
     if !did {
         list();
     }
+    Ok(())
+}
+
+const GIMP_ARCHIVE_PIN_FILE: &str = ".upstream-pin";
+const GIMP_ARCHIVE_NOTICES: &[&str] = &["README.md", "LICENSE-MIT", "LICENSE-APACHE", "SOURCES.md"];
+const GIMP_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Copy the exact verified GIMP set. The producer writes the upstream pin into
+/// the archive and the consumer verifies it before placing files in corpus/gimp.
+fn copy_gimp_for_ci(source: &Path, dest: &Path, manifest: &Entries, from_archive: bool) -> Result<(), String> {
+    let mut expected = BTreeMap::new();
+    for (hash, name) in manifest {
+        if name.is_empty()
+            || name == GIMP_ARCHIVE_PIN_FILE
+            || name.contains("..")
+            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            || expected.insert(name.as_str(), Some(hash.as_str())).is_some()
+        {
+            return Err(format!("gimp: invalid fixture name {name:?}"));
+        }
+    }
+    if expected.is_empty() {
+        return Err("gimp: empty fixture manifest".into());
+    }
+    for &name in GIMP_ARCHIVE_NOTICES {
+        if expected.insert(name, None).is_some() {
+            return Err(format!("gimp: fixture conflicts with archive metadata: {name}"));
+        }
+    }
+    if !std::fs::symlink_metadata(source).map_err(|e| format!("{}: {e}", source.display()))?.is_dir() {
+        return Err(format!("{}: expected a regular directory", source.display()));
+    }
+    let pin = format!("{PHOTOZ_CORPUS_GIMP_COMMIT}\n");
+    if from_archive {
+        let bytes = regular_corpus_bytes(&source.join(GIMP_ARCHIVE_PIN_FILE), 64)?;
+        if bytes != pin.as_bytes() {
+            return Err("gimp: archive upstream pin mismatch".into());
+        }
+    }
+    let parent = dest.parent().ok_or_else(|| format!("gimp: no parent for {}", dest.display()))?;
+    let mut stage = CorpusStage::new(parent, "gimp")?;
+    let files = stage.path.join("files");
+    std::fs::create_dir(&files).map_err(|e| format!("create {}: {e}", files.display()))?;
+    for entry in std::fs::read_dir(source).map_err(|e| format!("{}: {e}", source.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", source.display()))?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else { return Err("gimp: non-UTF-8 archive entry".into()) };
+        if from_archive && name == GIMP_ARCHIVE_PIN_FILE {
+            continue;
+        }
+        let Some(hash) = expected.remove(name) else { return Err(format!("gimp: unexpected file {name}")) };
+        let bytes = regular_corpus_bytes(&entry.path(), GIMP_MAX_FILE_BYTES)?;
+        if let Some(hash) = hash
+            && crate::sha256::hex(&bytes) != hash
+        {
+            return Err(format!("gimp: {name}: sha256 mismatch"));
+        }
+        std::fs::write(files.join(name), bytes).map_err(|e| format!("gimp: write {name}: {e}"))?;
+    }
+    if !expected.is_empty() {
+        return Err(format!("gimp: missing files {:?}", expected.keys().collect::<Vec<_>>()));
+    }
+    if !from_archive {
+        std::fs::write(files.join(GIMP_ARCHIVE_PIN_FILE), pin).map_err(|e| format!("gimp: write archive pin: {e}"))?;
+    }
+    let backup = stage.path.join("previous");
+    install_verified_corpus("gimp", dest, &files, &backup, &mut stage.keep, |from, to| std::fs::rename(from, to))?;
+    println!("gimp: verified {} fixtures at {}", manifest.len(), dest.display());
     Ok(())
 }
 
@@ -95,7 +192,7 @@ fn local_clone() -> Result<PathBuf, String> {
 }
 
 /// Fetches every corpus that is missing or stale (verified ones are left alone). With `local`,
-/// `corpus/photoshop` is copied from the authoring clone of photoz-corpus instead. With
+/// `corpus/photoshop` and `corpus/gimp` are copied from the authoring clone of photoz-corpus instead. With
 /// `update`, every pinned corpus is refetched and its manifest rewritten (`--update-manifest`).
 pub fn fetch_all(local: bool, update: bool) -> Result<(), String> {
     fetch_pngsuite()?;
@@ -105,10 +202,11 @@ pub fn fetch_all(local: bool, update: bool) -> Result<(), String> {
 }
 
 /// Calls `fetch(corpus, from_clone, update)` for every pinned corpus; `from_clone` is set for
-/// `corpus/photoshop` when `local`.
+/// the photoz-corpus sets (`corpus/photoshop`, `corpus/gimp`) when `local`.
 fn fetch_pinned(local: bool, update: bool, mut fetch: impl FnMut(&PinnedCorpus, bool, bool) -> Result<(), String>) -> Result<(), String> {
     for c in corpus_pins::ALL {
-        fetch(c, local && std::ptr::eq(*c, &corpus_pins::PHOTOSHOP), update)?;
+        let ours = std::ptr::eq(*c, &corpus_pins::PHOTOSHOP) || std::ptr::eq(*c, &corpus_pins::GIMP);
+        fetch(c, local && ours, update)?;
     }
     Ok(())
 }
@@ -136,6 +234,9 @@ fn list() {
                      https://github.com/storytold/photoz-corpus at {PHOTOZ_CORPUS_COMMIT}
                      manifest xtask/photoshop-corpus.sha256. Fetch: --photoshop
                      (--photoshop --local copies from ../photoz-corpus or $PHOTOZ_CORPUS_REPO)
+  corpus/gimp/       [{}] our GIMP-authored XCF oracles with GIMP's PNG renderings (MIT OR Apache-2.0),
+                     from the same repository at {PHOTOZ_CORPUS_GIMP_COMMIT}
+                     manifest xtask/gimp-corpus.sha256. Fetch: --gimp (--gimp --local copies from the clone)
   corpus/psd/        [{}] 170 small psd-tools + ag-psd files (MIT), psd-tools@{} and
                      ag-psd@{}, manifest xtask/psd-corpus.sha256. Fetch: --psd
   corpus/psd-tools/  [{}] the full psd-tools test set (MIT) at {PSD_TOOLS_COMMIT}
@@ -146,6 +247,8 @@ fn list() {
                      manifest xtask/exr-corpus.sha256. Fetch: --exr
   corpus/affinity/   [{}] public Affinity documents and #1606 samples (CC0, MIT), with PNG references;
                      manifest xtask/affinity-corpus.sha256. Fetch: --affinity
+  corpus/atn/        [{}] Photoshop Actions sets from seven public repositories (MIT, BSD, Unlicense);
+                     manifest xtask/atn-corpus.sha256. Fetch: --atn
   corpus/pngsuite/   [{}] PngSuite (public domain), {PNGSUITE_URL}. Fetch: --pngsuite
   corpus/pixls/      [opt-in] real camera raws from raw.pixls.us (public domain), one per decode
                      path plus the known-unsupported packed ORF. Fetch: --pixls (opt-in)
@@ -153,6 +256,7 @@ fn list() {
 Pins: xtask/src/corpus_pins.rs. Moving one: change it, then --<name> --update-manifest.",
         corpus.display(),
         status(corpus_pins::PHOTOSHOP.is_current()),
+        status(corpus_pins::GIMP.is_current()),
         status(corpus_pins::PSD_MIXED.is_current()),
         &PSD_TOOLS_COMMIT[..12],
         &AG_PSD_COMMIT[..12],
@@ -163,6 +267,7 @@ Pins: xtask/src/corpus_pins.rs. Moving one: change it, then --<name> --update-ma
         status(corpus_pins::EXR.is_current()),
         &OPENEXR_COMMIT[..12],
         status(corpus_pins::AFFINITY.is_current()),
+        status(corpus_pins::ATN.is_current()),
         status(png_ok),
     );
 }
@@ -173,7 +278,7 @@ const PNGSUITE_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 static PNGSUITE_STAGE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Do not trust cached filenames, symlinks, or a file's size remaining unchanged during a read.
-fn pngsuite_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+fn regular_corpus_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() || meta.len() > limit {
         return Err(format!("{}: expected a regular file of at most {limit} bytes", path.display()));
@@ -217,7 +322,7 @@ fn verify_pngsuite(dir: &Path, manifest: &str) -> Result<(), String> {
         let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
         let name = entry.file_name();
         let hash = name.to_str().and_then(|n| expected.get(n)).ok_or_else(|| format!("pngsuite: unexpected file {}", entry.path().display()))?;
-        let bytes = pngsuite_bytes(&entry.path(), PNGSUITE_MAX_FILE_BYTES)?;
+        let bytes = regular_corpus_bytes(&entry.path(), PNGSUITE_MAX_FILE_BYTES)?;
         if crate::sha256::hex(&bytes) != **hash {
             return Err(format!("pngsuite: {}: sha256 mismatch", entry.path().display()));
         }
@@ -229,28 +334,28 @@ fn verify_pngsuite(dir: &Path, manifest: &str) -> Result<(), String> {
     Ok(())
 }
 
-struct PngSuiteStage {
+struct CorpusStage {
     path: PathBuf,
     keep: bool,
 }
 
-impl PngSuiteStage {
-    fn new(corpus: &Path) -> Result<Self, String> {
+impl CorpusStage {
+    fn new(corpus: &Path, name: &str) -> Result<Self, String> {
         std::fs::create_dir_all(corpus).map_err(|e| format!("create {}: {e}", corpus.display()))?;
         for _ in 0..100 {
             let id = PNGSUITE_STAGE_ID.fetch_add(1, Ordering::Relaxed);
-            let path = corpus.join(format!(".pngsuite-{}-{id}", std::process::id()));
+            let path = corpus.join(format!(".{name}-{}-{id}", std::process::id()));
             match std::fs::create_dir(&path) {
                 Ok(()) => return Ok(Self { path, keep: false }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("create {}: {e}", path.display())),
             }
         }
-        Err("pngsuite: could not create a staging directory".into())
+        Err(format!("{name}: could not create a staging directory"))
     }
 }
 
-impl Drop for PngSuiteStage {
+impl Drop for CorpusStage {
     fn drop(&mut self) {
         if !self.keep {
             let _ = std::fs::remove_dir_all(&self.path);
@@ -260,7 +365,8 @@ impl Drop for PngSuiteStage {
 
 /// Keep the old cache until the verified replacement is in place. On a failed rollback its
 /// backup remains in staging and the error names it, rather than deleting the only copy.
-fn install_pngsuite(
+fn install_verified_corpus(
+    name: &str,
     dest: &Path,
     files: &Path,
     backup: &Path,
@@ -273,15 +379,15 @@ fn install_pngsuite(
         Err(e) => return Err(format!("{}: {e}", dest.display())),
     };
     if had_cache {
-        rename(dest, backup).map_err(|e| format!("pngsuite: preserve {}: {e}", dest.display()))?;
+        rename(dest, backup).map_err(|e| format!("{name}: preserve {}: {e}", dest.display()))?;
         *backup_retained = true;
     }
     if let Err(e) = rename(files, dest) {
         if had_cache && let Err(restore) = rename(backup, dest) {
-            return Err(format!("pngsuite: install failed ({e}); restore failed ({restore}); old cache retained at {}", backup.display()));
+            return Err(format!("{name}: install failed ({e}); restore failed ({restore}); old cache retained at {}", backup.display()));
         }
         *backup_retained = false;
-        return Err(format!("pngsuite: install failed: {e}"));
+        return Err(format!("{name}: install failed: {e}"));
     }
     *backup_retained = false;
     Ok(())
@@ -300,10 +406,10 @@ fn fetch_pngsuite_in(
         println!("pngsuite: {} already matches its manifest", dest.display());
         return Ok(());
     }
-    let mut stage = PngSuiteStage::new(corpus)?;
+    let mut stage = CorpusStage::new(corpus, "pngsuite")?;
     let archive = stage.path.join("archive.tgz");
     download(&archive)?;
-    let bytes = pngsuite_bytes(&archive, PNGSUITE_MAX_ARCHIVE_BYTES)?;
+    let bytes = regular_corpus_bytes(&archive, PNGSUITE_MAX_ARCHIVE_BYTES)?;
     if crate::sha256::hex(&bytes) != archive_hash {
         return Err("pngsuite: archive sha256 mismatch; nothing extracted".into());
     }
@@ -312,7 +418,7 @@ fn fetch_pngsuite_in(
     extract(&archive, &files)?;
     verify_pngsuite(&files, manifest)?;
     let backup = stage.path.join("previous");
-    install_pngsuite(&dest, &files, &backup, &mut stage.keep, rename)?;
+    install_verified_corpus("pngsuite", &dest, &files, &backup, &mut stage.keep, rename)?;
     println!("pngsuite: verified {}", dest.display());
     Ok(())
 }
@@ -363,7 +469,20 @@ fn fetch_pngsuite() -> Result<(), String> {
         PNGSUITE_MANIFEST,
         |archive| {
             let mut curl = Command::new("curl");
-            curl.args(["-fsSL", "--retry", "3", "--max-filesize", &PNGSUITE_MAX_ARCHIVE_BYTES.to_string(), "-A", USER_AGENT, "-o", "-", PNGSUITE_URL]);
+            curl.args([
+                "-fsSL",
+                "--proto-redir",
+                "=https",
+                "--retry",
+                "3",
+                "--max-filesize",
+                &PNGSUITE_MAX_ARCHIVE_BYTES.to_string(),
+                "-A",
+                USER_AGENT,
+                "-o",
+                "-",
+                PNGSUITE_URL,
+            ]);
             download_pngsuite(curl, archive)
         },
         |archive, files| {
@@ -393,7 +512,7 @@ pub fn test_cmd(args: &[&str]) -> Result<(), String> {
     let mut raw_changed = false;
     if ours.contains(&"--changed") {
         let changed = changed_files()?;
-        let hits: Vec<&String> = changed.iter().filter(|f| CRITICAL.iter().any(|c| f.starts_with(c))).collect();
+        let hits: Vec<&String> = changed.iter().filter(|f| is_critical(f)).collect();
         if hits.is_empty() {
             println!("test-corpus --changed: nothing under {} changed since origin/main; skipping", CRITICAL.join(", "));
             return Ok(());
@@ -445,335 +564,4 @@ pub fn test_cmd(args: &[&str]) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The flags each pinned corpus is fetched with by `fetch_all(local, update)`.
-    fn calls(local: bool, update: bool) -> Vec<(&'static str, bool)> {
-        let mut seen = Vec::new();
-        let r = fetch_pinned(local, update, |c, _, u| {
-            seen.push((c.name, u));
-            Ok(())
-        });
-        assert_eq!(r, Ok(()));
-        seen
-    }
-
-    #[test]
-    fn all_with_update_manifest_updates_every_pinned_corpus() {
-        for local in [false, true] {
-            let seen = calls(local, true);
-            assert_eq!(seen.len(), corpus_pins::ALL.len());
-            assert!(seen.iter().all(|(_, u)| *u), "--all --update-manifest dropped the flag: {seen:?}");
-        }
-    }
-
-    #[test]
-    fn all_without_update_manifest_only_verifies() {
-        assert!(calls(false, false).iter().all(|(_, u)| !*u));
-    }
-
-    const FIXTURE_FILES: &[(&str, &[u8])] = &[("a.png", b"alpha"), ("b.png", b"beta"), ("PngSuite.LICENSE", b"fixture licence")];
-    const FIXTURE_ARCHIVE: &[u8] = b"owned archive fixture";
-
-    struct Fixture(PathBuf);
-
-    impl Fixture {
-        fn new() -> Self {
-            let id = PNGSUITE_STAGE_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("photoz-pngsuite-test-{}-{id}", std::process::id()));
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-
-        fn cache(&self) -> PathBuf {
-            self.0.join("pngsuite")
-        }
-
-        fn old_cache(&self) {
-            std::fs::create_dir(self.cache()).unwrap();
-            std::fs::write(self.cache().join("old.png"), b"old cache bytes").unwrap();
-        }
-
-        fn assert_old_cache(&self) {
-            assert_eq!(std::fs::read(self.cache().join("old.png")).unwrap(), b"old cache bytes");
-            assert_eq!(std::fs::read_dir(&self.0).unwrap().count(), 1, "staging was not cleaned");
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn fixture_manifest() -> String {
-        FIXTURE_FILES.iter().map(|(name, bytes)| format!("{}  {name}\n", crate::sha256::hex(bytes))).collect()
-    }
-
-    fn fixture_extract(_: &Path, files: &Path) -> Result<(), String> {
-        for (name, bytes) in FIXTURE_FILES {
-            std::fs::write(files.join(name), bytes).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-
-    fn fixture_download(archive: &Path) -> Result<(), String> {
-        std::fs::write(archive, FIXTURE_ARCHIVE).map_err(|e| e.to_string())
-    }
-
-    fn fixture_fetch(corpus: &Path) -> Result<(), String> {
-        fetch_pngsuite_in(corpus, &crate::sha256::hex(FIXTURE_ARCHIVE), &fixture_manifest(), fixture_download, fixture_extract, |from, to| {
-            std::fs::rename(from, to)
-        })
-    }
-
-    #[test]
-    fn pngsuite_cache_checks_bytes_names_and_regular_files() {
-        let f = Fixture::new();
-        std::fs::create_dir(f.cache()).unwrap();
-        fixture_extract(Path::new("unused"), &f.cache()).unwrap();
-        assert!(verify_pngsuite(&f.cache(), &fixture_manifest()).is_ok());
-        std::fs::write(f.cache().join("a.png"), b"changed").unwrap();
-        assert!(verify_pngsuite(&f.cache(), &fixture_manifest()).unwrap_err().contains("sha256 mismatch"));
-        fixture_extract(Path::new("unused"), &f.cache()).unwrap();
-        std::fs::remove_file(f.cache().join("a.png")).unwrap();
-        assert!(verify_pngsuite(&f.cache(), &fixture_manifest()).unwrap_err().contains("missing files"));
-        fixture_extract(Path::new("unused"), &f.cache()).unwrap();
-        std::fs::write(f.cache().join("extra.png"), b"extra").unwrap();
-        assert!(verify_pngsuite(&f.cache(), &fixture_manifest()).unwrap_err().contains("unexpected file"));
-        std::fs::remove_file(f.cache().join("extra.png")).unwrap();
-        std::fs::remove_file(f.cache().join("a.png")).unwrap();
-        std::fs::create_dir(f.cache().join("a.png")).unwrap();
-        assert!(verify_pngsuite(&f.cache(), &fixture_manifest()).unwrap_err().contains("regular file"));
-    }
-
-    #[test]
-    fn pngsuite_valid_cache_needs_no_download_or_extraction() {
-        let f = Fixture::new();
-        fixture_fetch(&f.0).unwrap();
-        fetch_pngsuite_in(
-            &f.0,
-            "unused",
-            &fixture_manifest(),
-            |_| panic!("valid cache downloaded"),
-            |_, _| panic!("valid cache extracted"),
-            |_, _| panic!("valid cache renamed"),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn pngsuite_repairs_unverified_175_file_cache_and_removes_extras() {
-        let f = Fixture::new();
-        std::fs::create_dir(f.cache()).unwrap();
-        for i in 0..175 {
-            std::fs::write(f.cache().join(format!("fake-{i}.png")), b"not a PNG").unwrap();
-        }
-        fixture_fetch(&f.0).unwrap();
-        assert!(verify_pngsuite(&f.cache(), &fixture_manifest()).is_ok());
-        assert_eq!(std::fs::read_dir(f.cache()).unwrap().count(), FIXTURE_FILES.len());
-        assert_eq!(std::fs::read_dir(&f.0).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn pngsuite_unexpected_or_truncated_archive_never_reaches_extractor() {
-        for bad in [b"unexpected".as_slice(), &FIXTURE_ARCHIVE[..4]] {
-            let f = Fixture::new();
-            f.old_cache();
-            let e = fetch_pngsuite_in(
-                &f.0,
-                &crate::sha256::hex(FIXTURE_ARCHIVE),
-                &fixture_manifest(),
-                |a| std::fs::write(a, bad).map_err(|e| e.to_string()),
-                |_, _| panic!("unverified archive reached extractor"),
-                |_, _| panic!("unverified archive reached installation"),
-            )
-            .unwrap_err();
-            assert!(e.contains("archive sha256 mismatch"));
-            f.assert_old_cache();
-        }
-    }
-
-    #[test]
-    fn pngsuite_download_or_extraction_failure_keeps_old_cache() {
-        let f = Fixture::new();
-        f.old_cache();
-        assert!(
-            fetch_pngsuite_in(
-                &f.0,
-                "unused",
-                &fixture_manifest(),
-                |_| Err("offline".into()),
-                |_, _| panic!("failed download extracted"),
-                |_, _| panic!("failed download installed")
-            )
-            .unwrap_err()
-            .contains("offline")
-        );
-        f.assert_old_cache();
-        assert!(
-            fetch_pngsuite_in(
-                &f.0,
-                &crate::sha256::hex(FIXTURE_ARCHIVE),
-                &fixture_manifest(),
-                fixture_download,
-                |_, files| {
-                    std::fs::write(files.join("partial.png"), b"partial").unwrap();
-                    Err("extract failed".into())
-                },
-                |_, _| panic!("failed extraction installed")
-            )
-            .unwrap_err()
-            .contains("extract failed")
-        );
-        f.assert_old_cache();
-        for extra in [false, true] {
-            let e = fetch_pngsuite_in(
-                &f.0,
-                &crate::sha256::hex(FIXTURE_ARCHIVE),
-                &fixture_manifest(),
-                fixture_download,
-                |a, files| {
-                    fixture_extract(a, files)?;
-                    if extra {
-                        std::fs::write(files.join("extra.png"), b"extra").unwrap();
-                    } else {
-                        std::fs::remove_file(files.join("a.png")).unwrap();
-                    }
-                    Ok(())
-                },
-                |_, _| panic!("unverified extraction installed"),
-            )
-            .unwrap_err();
-            assert!(e.contains(if extra { "unexpected file" } else { "missing files" }));
-            f.assert_old_cache();
-        }
-    }
-
-    #[test]
-    fn pngsuite_failed_installation_restores_old_cache() {
-        for fail_backup in [false, true] {
-            let f = Fixture::new();
-            f.old_cache();
-            let e = fetch_pngsuite_in(&f.0, &crate::sha256::hex(FIXTURE_ARCHIVE), &fixture_manifest(), fixture_download, fixture_extract, |from, to| {
-                if (fail_backup && from == f.cache()) || (!fail_backup && from.file_name().is_some_and(|n| n == "files")) {
-                    Err(std::io::Error::other("injected rename failure"))
-                } else {
-                    std::fs::rename(from, to)
-                }
-            })
-            .unwrap_err();
-            assert!(e.contains("injected rename failure"));
-            f.assert_old_cache();
-        }
-    }
-
-    #[test]
-    fn pngsuite_failed_rollback_retains_and_names_the_backup() {
-        let f = Fixture::new();
-        f.old_cache();
-        let e = fetch_pngsuite_in(&f.0, &crate::sha256::hex(FIXTURE_ARCHIVE), &fixture_manifest(), fixture_download, fixture_extract, |from, to| {
-            if from == f.cache() { std::fs::rename(from, to) } else { Err(std::io::Error::other("injected install and rollback failure")) }
-        })
-        .unwrap_err();
-        let stage = std::fs::read_dir(&f.0).unwrap().next().unwrap().unwrap().path();
-        let backup = stage.join("previous");
-        assert!(e.contains(&backup.display().to_string()), "{e}");
-        assert_eq!(std::fs::read(backup.join("old.png")).unwrap(), b"old cache bytes");
-        std::fs::rename(backup, f.cache()).unwrap();
-    }
-
-    #[test]
-    fn pngsuite_reads_are_bounded_and_malformed_manifests_are_rejected() {
-        let f = Fixture::new();
-        let file = f.0.join("large");
-        std::fs::File::create(&file).unwrap().set_len(PNGSUITE_MAX_ARCHIVE_BYTES + 1).unwrap();
-        assert!(pngsuite_bytes(&file, PNGSUITE_MAX_ARCHIVE_BYTES).unwrap_err().contains("regular file"));
-        for malformed in ["", "invalid", "00  a.png", &format!("{}  ../outside\n", crate::sha256::hex(b""))] {
-            assert!(verify_pngsuite(&f.0, malformed).is_err());
-        }
-    }
-
-    #[test]
-    fn pngsuite_download_copy_accepts_boundary_and_never_writes_excess() {
-        let limit = PNGSUITE_MAX_ARCHIVE_BYTES as usize;
-        for len in [limit - 1, limit, limit + 1, limit * 2] {
-            let data = vec![0xa5; len];
-            let mut out = Vec::new();
-            let result = copy_pngsuite_download(&mut std::io::Cursor::new(&data), &mut out);
-            assert_eq!(result.is_ok(), len <= limit);
-            assert_eq!(out, data[..len.min(limit)]);
-        }
-    }
-
-    // The ordinary test invocation returns immediately. Only this test's child command
-    // enables emission; it stays alive so cleanup must kill and reap that particular child.
-    #[test]
-    fn pngsuite_stream_fixture() {
-        if std::env::var_os("PHOTOZ_PNGSUITE_STREAM_TEST").is_some() {
-            let mut out = std::io::stdout().lock();
-            for _ in 0..256 {
-                let _ = out.write_all(&[0xa5; 8192]);
-            }
-            std::thread::park();
-        }
-    }
-
-    fn stream_child() -> Child {
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "corpus::tests::pngsuite_stream_fixture", "--nocapture"])
-            .env("PHOTOZ_PNGSUITE_STREAM_TEST", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    }
-
-    #[test]
-    fn pngsuite_oversize_and_io_failures_kill_and_reap_only_the_download_child() {
-        struct FailedRead;
-        impl Read for FailedRead {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("injected read failure"))
-            }
-        }
-        struct FailedWrite;
-        impl Write for FailedWrite {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("injected write failure"))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut child = stream_child();
-        let stdout = child.stdout.take().unwrap();
-        let mut out = Vec::new();
-        assert!(finish_pngsuite_download(&mut child, stdout, &mut out).unwrap_err().contains("archive exceeds"));
-        assert_eq!(out.len() as u64, PNGSUITE_MAX_ARCHIVE_BYTES);
-        assert!(child.try_wait().unwrap().is_some());
-
-        let mut child = stream_child();
-        assert!(child.try_wait().unwrap().is_none());
-        assert!(finish_pngsuite_download(&mut child, FailedRead, &mut Vec::new()).unwrap_err().contains("injected read failure"));
-        assert!(child.try_wait().unwrap().is_some());
-
-        let mut child = stream_child();
-        let stdout = child.stdout.take().unwrap();
-        assert!(finish_pngsuite_download(&mut child, stdout, &mut FailedWrite).unwrap_err().contains("injected write failure"));
-        assert!(child.try_wait().unwrap().is_some());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn pngsuite_cache_rejects_symlinks_even_when_target_bytes_match() {
-        let f = Fixture::new();
-        std::fs::create_dir(f.cache()).unwrap();
-        fixture_extract(Path::new("unused"), &f.cache()).unwrap();
-        std::fs::write(f.0.join("target"), b"alpha").unwrap();
-        std::fs::remove_file(f.cache().join("a.png")).unwrap();
-        std::os::unix::fs::symlink(f.0.join("target"), f.cache().join("a.png")).unwrap();
-        assert!(verify_pngsuite(&f.cache(), &fixture_manifest()).unwrap_err().contains("regular file"));
-    }
-}
+mod tests;
