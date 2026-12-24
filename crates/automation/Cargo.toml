@@ -6,28 +6,63 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+gpu = [
+    "dep:photoz-gpu",
+    "dep:wgpu",
+    "dep:pollster",
+    "photoz-gpu/native",
+]
+
 [lints]
 workspace = true
 
 [dependencies]
-photoz-geom = { workspace = true }
 photoz-doc = { workspace = true }
+photoz-raster = { workspace = true }
 photoz-compose = { workspace = true }
 photoz-codecs = { workspace = true }
+photoz-formats = { workspace = true }
 photoz-io = { workspace = true }
 photoz-format = { path = "../format" }
 photoz-engine = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-rmcp = { version = "3.5", default-features = false, features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3.5", default-features = false, features = ["client", "server", "macros", "transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync", "net", "io-util", "time"] }
-base64 = "0.22"
+base64 = "0.23"
 schemars = "1"
 getrandom = { workspace = true }
 cap-std = "4"
+clap = { workspace = true }
+# The framework through its facade: the control channel's handshake (`craft::automation::security`),
+# the agent settings, the AppZ's switch and the connection file (`craft::automation::agents`),
+# and the in-app agent's tool trait and bridge (`craft::agent`, `in_app`).
+craft = { workspace = true, features = ["agent", "automation-agents", "control-agents"] }
+# The in-app agent's tool thread reports what it could not do (`in_app`).
+log = { workspace = true }
+
+# Optional native GPU rendering backend
+photoz-gpu = { workspace = true, optional = true }
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"], optional = true }
+pollster = { version = "1", optional = true }
 
 [dev-dependencies]
+# Built-in profiles as synthetic working-space files for the desktop mode-change tests.
+craft-cms = { workspace = true }
+# Their folder: created exclusively, removed on drop even when an assertion panics. The same
+# version the engine already uses.
+tempfile = "3"
+photoz-color = { workspace = true }
+photoz-geom = { workspace = true }
+# Synthetic camera raws (#7789).
+photoz-raw = { workspace = true, features = ["testgen"] }
+# Tiny generated PSDs and the scoped estimate charge for the high-memory approval tests
+# (no multi-gigabyte fixture or global override).
+photoz-io = { workspace = true, features = ["testgen"] }
+craft-psd = { workspace = true, features = ["testgen"] }
 rmcp = { version = "3.5", default-features = false, features = ["client", "server", "macros", "transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync", "net", "io-util", "time"] }
 
