@@ -48,7 +48,7 @@ On a Wayland session, files dropped on the PhotoZ window do not open yet. Use **
 
 ## FreeBSD and the web
 
-FreeBSD 14 (x86_64) has a tarball, `photoz-<version>-freebsd-x86_64.tar.gz`, laid out like `/usr/local`. The web version comes as `photoz-web-<version>.zip`, a static site you host on any web server. It runs in a modern browser.
+FreeBSD 15.1 or later (x86_64) has a prebuilt tarball, `photoz-<version>-freebsd-x86_64.tar.gz`, laid out like `/usr/local`. The web version comes as `photoz-web-<version>.zip`, a static site you host on any web server. It runs in a modern browser.
 
 ## Check your download
 
