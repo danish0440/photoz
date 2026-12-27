@@ -1,0 +1,68 @@
+//! #647: Export As's Metadata: None (`XmpEmbed::None`) embeds none of the document's XMP (the
+//! packet lists the text of every type layer and one id per placed document); the default,
+//! `XmpEmbed::All`, keeps it as Save As does, and layered saves (PSD, `.pcraft`) always keep it.
+
+use photoz_color::{ColorMode, SampleType};
+use photoz_doc::{Document, Layer, LayerContent, Size};
+use photoz_io::{ExportOptions, XmpEmbed, export};
+use photoz_raster::Surface;
+
+const XMP: &str = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF>\
+<photoshop:DocumentAncestors><rdf:Bag><rdf:li>xmp.did:11111111-2222-3333-4444-555555555555</rdf:li></rdf:Bag></photoshop:DocumentAncestors>\
+<photoshop:TextLayers><rdf:Bag><rdf:li>Secret campaign copy</rdf:li></rdf:Bag></photoshop:TextLayers>\
+</rdf:RDF></x:xmpmeta>";
+
+fn doc_with_xmp() -> Document {
+    let mut d = Document::new("x", Size::new(8, 6), ColorMode::Rgb, SampleType::U8);
+    let mut s = Surface::new(d.pixel_format());
+    s.fill_rect(photoz_geom::Rect::new(0, 0, 8, 6), &[0.5, 0.4, 0.3, 1.0]);
+    d.layers.push(Layer::new("flat", LayerContent::Raster(s)));
+    d.metadata.xmp = Some(XMP.into());
+    d
+}
+
+fn leaks_xmp(bytes: &[u8]) -> bool {
+    let s = String::from_utf8_lossy(bytes);
+    s.contains("x:xmpmeta") || s.contains("DocumentAncestors") || s.contains("Secret campaign copy")
+}
+
+#[test]
+fn metadata_none_embeds_no_xmp() {
+    let opts = ExportOptions { xmp: XmpEmbed::None, ..ExportOptions::default() };
+    for ext in ["png", "jpg", "webp", "tif"] {
+        let r = export(&doc_with_xmp(), &format!("out.{ext}"), &opts).expect(ext);
+        assert!(!leaks_xmp(&r.bytes), "{ext}: the document XMP leaked into the export");
+    }
+}
+
+/// A PDF's notes carry text, names and dates, so a save that leaves metadata out has none.
+#[test]
+fn metadata_none_writes_no_notes_into_a_pdf() {
+    let mut d = doc_with_xmp();
+    d.notes.push(photoz_doc::Note { text: "for the team".into(), author: "Ana".into(), ..Default::default() });
+    for (xmp, written) in [(XmpEmbed::All, 1), (XmpEmbed::None, 0)] {
+        let r = export(&d, "out.pdf", &ExportOptions { xmp, ..ExportOptions::default() }).expect("pdf");
+        assert_eq!(photoz_io::pdf::read_notes(&r.bytes).unwrap().0.len(), written, "{xmp:?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("notes were not written")), written == 0, "{xmp:?}");
+    }
+}
+
+#[test]
+fn all_embeds_the_whole_packet_and_is_the_default() {
+    assert_eq!(ExportOptions::default().xmp, XmpEmbed::All);
+    let opts = ExportOptions { xmp: XmpEmbed::All, ..ExportOptions::default() };
+    for ext in ["png", "jpg", "webp"] {
+        let r = export(&doc_with_xmp(), &format!("out.{ext}"), &opts).expect(ext);
+        assert!(leaks_xmp(&r.bytes), "{ext}: XmpEmbed::All must embed the packet");
+    }
+}
+
+#[test]
+fn layered_saves_keep_the_xmp_whatever_the_option() {
+    for opts in [ExportOptions::default(), ExportOptions { xmp: XmpEmbed::None, ..ExportOptions::default() }] {
+        let psd = export(&doc_with_xmp(), "out.psd", &opts).expect("psd");
+        assert!(leaks_xmp(&psd.bytes), "PSD always keeps the document XMP");
+        let pcraft = export(&doc_with_xmp(), "out.pcraft", &opts).expect("pcraft");
+        assert!(leaks_xmp(&pcraft.bytes), ".pcraft always keeps the document XMP");
+    }
+}
