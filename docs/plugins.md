@@ -18,12 +18,19 @@ This page is the contract for plug-in authors and the reference for the host
 | `plugin.reload` | `{"path": "folder"}` (default: the preference folder) | Loads every `*.wasm` in a folder; a bad module is reported and skipped. |
 
 In the app, installed filters appear under **Filter › Plug-ins** (with a generated dialog and live
-preview when they have parameters), next to **Install Plug-in…**.
+preview when they have parameters), next to **Install Plug-in…**. **Plugins › Plugins Panel** opens a panel that
+lists them by name; choosing one there does the same. **Plugins › Manage Plugins…** (`plugin.manage`) lists what is
+installed and removes a plug-in with `plugin.remove`. A plug-in from the additional folder below keeps its file there,
+so it is loaded again at the next start.
 
 **Preference folder.** Edit › Preferences › Plug-ins › *Use Additional Plug-ins Folder* plus
 *Additional Plug-ins Folder*: when both are set, every `*.wasm` in that folder (not recursive) is
 installed at startup and whenever the preference changes (native builds only; the web build installs
-from bytes).
+from bytes). A folder that takes more than 2 s does not hold up startup; `plugin.list` reports
+`"loading": true` until it answers. Meanwhile whatever needs a plug-in that is not installed yet
+(running or removing it, a smart filter's re-render, `plugin.install` with `"replace": false`) waits
+for the folder. The exception is a dialog that reads the pixels below a smart filter (Filter Gallery,
+Liquify): it waits at most 2 s in all and then leaves the missing plug-in out of those pixels.
 
 Plug-ins are installed **per process**, not per document. A smart filter recorded from a plug-in
 (`{"command": "plugin.run", "params": {"id", "params"}}`) re-runs on re-render while that plug-in is
@@ -41,6 +48,7 @@ build. Limits (`photoz_plugins::Limits`, defaults):
 | Host imports | none: no WASI, file system, network, clock or randomness | module rejected at install |
 | Module size | 32 MiB | rejected |
 | Linear memory | 512 MiB per instance | `memory.grow` returns -1; oversized initial memory fails |
+| Linear memory per run | 2 GiB across parallel bands (4 instances at the 512 MiB cap) | fewer bands run at once |
 | Instructions (fuel) | 50 M per call + 4,000 per sample for `pc_filter` | `Limit("instruction budget")` |
 | Wall clock | 60 s per run (native; checked every 20 M instructions) | `Limit("time budget")` |
 | Call depth | 1,024 frames | trap |
@@ -84,6 +92,7 @@ exports. All integers are `i32` unless noted; pointers are offsets into the modu
   "description": "What it does.",
   "params": {
     "amount": {"type": "number", "min": 0, "max": 100, "default": 50},
+    "shift":  {"type": "number", "min": 0, "max": 40, "default": 4, "unit": "px"},
     "steps":  {"type": "int", "min": 1, "max": 16, "default": 4},
     "mono":   {"type": "bool", "default": false},
     "mode":   {"type": "choice", "options": ["soft", "hard"], "default": "soft"}
@@ -98,10 +107,22 @@ exports. All integers are `i32` unless noted; pointers are offsets into the modu
 - `name`: the menu label (1–64 printable characters). Any script works, but control characters and
   Unicode format characters (bidi overrides and marks, zero-width spaces, soft hyphens) are rejected,
   except the zero-width joiner and non-joiner, and at least one character must be visible.
+  Invisible padding at the ends (white space, joiners, Hangul fillers, blank Braille and other
+  default-ignorable blanks, and variation selectors cut off by them) is removed before these checks,
+  so it does not count towards the limit; marks that belong to a kept character stay.
   `kind`: `"filter"` (the only kind in v1).
 - `params`: in dialog order. Names are `[A-Za-z0-9_]`, not starting with `_`, not `id`/`layer`.
   The host validates the user's values before calling: missing values take the default, numbers are
   clamped to `min..max` (ints rounded), a wrong type or an unknown choice is an error.
+- `unit` (optional, on `number` and `int` params): `"px"` marks a length in document pixels (a
+  radius, distance, shift or size); `"none"`, the default, is everything else (levels, factors,
+  counts, percentages). Any other value (an unknown string, a number…) is treated as `"none"`, as
+  when the field is absent, so older manifests keep installing. A filter dialog's live preview on a
+  large document runs on a reduced copy (Preferences › Performance › Low Resolution Previews), and
+  the host divides each `px` param by that reduction (ints rounded, kept within `min..max`) so the
+  preview shows the same lengths OK applies; when a `px` param with a positive `min` would drop below
+  it, the preview runs less reduced instead. Unitless params reach the preview unchanged, whatever
+  their name. OK, actions and smart filters always get the values as given.
 - `overlap` (0–256): pixels of context the filter needs around each output pixel (a blur radius).
   The host pads each band by `overlap` on every side, repeating the edge pixels of the canvas (or of
   off-canvas layer content), and keeps only the inner rectangle of the result.
