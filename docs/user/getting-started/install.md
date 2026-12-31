@@ -42,13 +42,21 @@ Pick one file from the release. Use `x86_64` for Intel and AMD, or `aarch64` for
 | Flatpak             | `photoz-<version>-linux-x86_64.flatpak`  | Run `flatpak install --user <file>`, then `flatpak run com.pintaz.photoz`. |
 | Tarball             | `photoz-<version>-linux-x86_64.tar.gz`   | Unpack it anywhere.                                                                |
 
+To upgrade PhotoZ after installing it from a `.flatpak` file, follow these steps.
+
+1. Download the newer `.flatpak` file.
+2. Run `flatpak install --user --reinstall <file>`.
+3. If Flatpak says PhotoZ is already installed, run `flatpak uninstall --user com.pintaz.photoz`, then install the new file with `flatpak install --user <file>`. Your settings are kept.
+
+A plain `flatpak install` omits the verification setup that `flatpak update` needs.
+
 The first time you run the AppImage, it adds its icon and menu entry under `~/.local/share`. Set `PHOTOZ_NO_DESKTOP_INTEGRATION=1` to skip that. For RISC-V, take the `riscv64` file: `photoz-<version>-linux-riscv64.tar.gz`, `.deb` or `.rpm`. The RISC-V tarball needs glibc 2.39 or newer.
 
 On a Wayland session, files dropped on the PhotoZ window do not open yet. Use **File › Open…** instead, or copy the image in your file manager and paste it with Ctrl+V. To drag and drop, start PhotoZ under XWayland with `WAYLAND_DISPLAY= photoz`. PhotoZ shows the right command for your install in a notice until you dismiss it.
 
 ## FreeBSD and the web
 
-FreeBSD 14 (x86_64) has a tarball, `photoz-<version>-freebsd-x86_64.tar.gz`, laid out like `/usr/local`. The web version comes as `photoz-web-<version>.zip`, a static site you host on any web server. It runs in a modern browser.
+FreeBSD 15.1 or later (x86_64) has a prebuilt tarball, `photoz-<version>-freebsd-x86_64.tar.gz`, laid out like `/usr/local`. The web version comes as `photoz-web-<version>.zip`, a static site you host on any web server. It runs in a modern browser.
 
 ## Check your download
 
