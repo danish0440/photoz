@@ -1,0 +1,765 @@
+use craft::imaging::ui::fill::FillOp;
+use craft::ui::canvas::PixelRect;
+use photoz_doc::LayerId;
+use photoz_engine::actions_cmds::ActionsExt;
+use serde_json::{Value, json};
+
+use super::preview::{compute_preview, plan_params};
+use super::*;
+use crate::control::dialogs::workspace_ui;
+
+#[path = "undo_keys_tests.rs"]
+mod undo_keys_tests;
+
+/// The fixture document and the selected square in its middle: small, as opening the workspace already previews a
+/// fill of it, with room around the square for 7 px donor patches.
+const WIDTH: i32 = 100;
+const HEIGHT: i32 = 80;
+const SIDE: i32 = 10;
+
+/// A textured layer (a checker of two colours over a gradient) with a [`SIDE`] px square selected.
+fn app_with_selection() -> Box<PhotozApp> {
+    let (x0, y0) = ((WIDTH - SIDE) / 2, (HEIGHT - SIDE) / 2);
+    let mut app = PhotozApp::new(photoz_engine::Session::new(), Default::default());
+    app.session.execute("file.new", json!({"width": WIDTH, "height": HEIGHT, "depth": 8})).unwrap();
+    app.session.execute("layer.new.layer", json!({})).unwrap();
+    app.session
+        .edit("paint", |doc, active| {
+            let s = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    let v = ((x / 6 + y / 6) % 2) as f32 * 0.5 + x as f32 / (2 * WIDTH) as f32;
+                    s.write_pixel(x, y, &[v, 0.3, 1.0 - v, 1.0]);
+                }
+            }
+            // A red blemish to remove.
+            for y in y0 + 2..y0 + SIDE - 2 {
+                for x in x0 + 2..x0 + SIDE - 2 {
+                    s.write_pixel(x, y, &[1.0, 0.0, 0.0, 1.0]);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    app.session.execute("select.rect", json!({"x": x0, "y": y0, "width": SIDE, "height": SIDE})).unwrap();
+    app.sync_views();
+    app
+}
+
+fn px(app: &PhotozApp, layer: LayerId, x: i32, y: i32) -> Vec<f32> {
+    app.session.active().unwrap().doc.layer(layer).unwrap().surface().unwrap().pixel(x, y)
+}
+
+/// The app's own context, which the dialog host and the remembered values run on.
+fn ctx(app: &PhotozApp) -> egui::Context {
+    app.ctx().clone()
+}
+
+/// One pass of the host with the app's taker, as a frame runs them.
+fn pass(app: &mut PhotozApp) {
+    let ctx = ctx(app);
+    crate::canvas::testing::frame(app);
+    take(app, &ctx);
+}
+
+/// A `{ui: …}` request to the open workspace, then the passes that report what it queued.
+fn ui(app: &mut PhotozApp, request: Value) -> Result<Value, String> {
+    let ctx = ctx(app);
+    let r = workspace_ui(app, &ctx, CMD, &request);
+    pass(app);
+    pass(app);
+    r
+}
+
+fn facts(app: &PhotozApp) -> Value {
+    describe(app).expect("the workspace is open")
+}
+
+fn sampled(app: &PhotozApp) -> u64 {
+    facts(app)["sampledProxyPixels"].as_u64().unwrap()
+}
+
+/// Runs passes until `done` holds of the facts (the preview job runs on another thread).
+fn settle(app: &mut PhotozApp, done: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..600 {
+        pass(app);
+        // The preview job waits on the framework's queue until a request finishes it, as `waitPreview` does.
+        craft::ui::runtime::pending::finish_jobs(&ctx(app), std::time::Duration::from_secs(30));
+        pass(app);
+        let d = facts(app);
+        if done(&d) {
+            return d;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the workspace did not settle: {}", facts(app));
+}
+
+fn close_all(app: &mut PhotozApp) {
+    for _ in 0..20 {
+        if app.caf.is_none() {
+            return;
+        }
+        pass(app);
+    }
+}
+
+/// The settings an empty recorded step reads (#14254); `{}` in a new profile until a fill ran.
+fn recorded_settings(app: &PhotozApp) -> Value {
+    app.session.prefs().dialogs.get(photoz_engine::atn_cmds::CAF_WORKSPACE_PREFS).cloned().expect("every profile has the entry")
+}
+
+fn hosted(app: &mut PhotozApp) -> &mut Hosted {
+    let id = app.caf.as_ref().unwrap().id;
+    app.framework.dialogs.get_mut_by_id::<Hosted>(id).unwrap()
+}
+
+#[test]
+fn brush_strokes_change_the_sampling_area_and_undo() {
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    pass(&mut app);
+    ui(&mut app, json!({"sampling": "rectangular"})).unwrap();
+    let all = sampled(&app);
+    assert_eq!(all, 100 * 80 - 100, "Rectangular: the whole window but the fill area");
+    // Subtracting (the default): a 10 px stroke takes about 10 × 60 px away.
+    ui(&mut app, json!({"stroke": {"points": [[20.0, 15.0], [80.0, 15.0]], "size": 10}})).unwrap();
+    let less = sampled(&app);
+    assert!((all - less).abs_diff(10 * 60 + 79) < 60, "{all} → {less}");
+    // Undo brings it back; redo takes it again.
+    ui(&mut app, json!({"undo": true})).unwrap();
+    assert_eq!(sampled(&app), all);
+    ui(&mut app, json!({"redo": true})).unwrap();
+    assert_eq!(sampled(&app), less);
+    // Custom starts empty and the brush adds; Alt reverses it.
+    ui(&mut app, json!({"sampling": "custom"})).unwrap();
+    let d = facts(&app);
+    assert_eq!((d["sampledProxyPixels"].as_u64(), d["brushMode"].as_str(), d["strokes"].as_u64()), (Some(0), Some("add"), Some(0)));
+    ui(&mut app, json!({"stroke": {"points": [[20.0, 60.0], [60.0, 60.0]], "size": 8}})).unwrap();
+    assert!(sampled(&app) > 300);
+    ui(&mut app, json!({"stroke": {"points": [[20.0, 60.0], [60.0, 60.0]], "size": 8, "alt": true}})).unwrap();
+    assert_eq!(sampled(&app), 0);
+    // Undoing the change of option restores Rectangular with its stroke.
+    for _ in 0..3 {
+        ui(&mut app, json!({"undo": true})).unwrap();
+    }
+    let d = facts(&app);
+    assert_eq!((d["settings"]["sampling"].as_str(), d["strokes"].as_u64(), d["brushMode"].as_str()), (Some("rectangular"), Some(1), Some("subtract")));
+}
+
+#[test]
+fn the_lasso_edits_the_fill_area_and_the_window_follows() {
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"lasso": {"op": "add", "points": [[65.0, 35.0], [75.0, 35.0], [75.0, 45.0], [65.0, 45.0]]}})).unwrap();
+    assert_eq!(facts(&app)["fillArea"], json!(200));
+    ui(&mut app, json!({"expand": 2})).unwrap();
+    let grown = facts(&app)["fillArea"].as_u64().unwrap();
+    assert!((301..=392).contains(&grown), "both squares grow by 2 px: {grown}");
+    ui(&mut app, json!({"undo": true, "lassoMode": "subtract"})).unwrap();
+    let d = facts(&app);
+    assert_eq!((d["fillArea"].as_u64(), d["lassoMode"].as_str()), (Some(200), Some("subtract")));
+    // Subtracting everything is refused: the fill area can't be empty.
+    ui(&mut app, json!({"lasso": {"op": "subtract", "points": [[0.0, 0.0], [100.0, 0.0], [100.0, 80.0], [0.0, 80.0]]}})).unwrap();
+    let d = facts(&app);
+    assert_eq!(d["fillArea"], json!(200));
+    assert!(d["error"].as_str().is_some_and(|e| e.contains("empty")), "{d}");
+    // The reset button goes back to the selection.
+    ui(&mut app, json!({"reset": "fillArea"})).unwrap();
+    assert_eq!(facts(&app)["fillArea"], json!(100));
+}
+
+/// A sampling area the Sampling Brush erased entirely previews as an error naming the
+/// problem, not as the black fill it would make; undoing the stroke brings the preview back.
+#[test]
+fn an_erased_sampling_area_previews_as_an_error() {
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"sampling": "rectangular"})).unwrap();
+    let ready = settle(&mut app, |d| d["previewReady"] == json!(true) && d["previewError"].is_null());
+    let samples = ready["sampledProxyPixels"].as_u64().unwrap();
+    assert!(samples > 0, "{ready}");
+    let revision = ready["previewRevision"].as_u64().unwrap();
+
+    // The radius covers all four corners of the 100 × 80 image.
+    ui(&mut app, json!({"stroke": {"points": [[50.0, 40.0]], "size": 140}})).unwrap();
+    let d = settle(&mut app, |d| !d["previewError"].is_null());
+    assert_eq!(d["sampledProxyPixels"].as_u64(), Some(0), "{d}");
+    assert!(d["previewError"].as_str().is_some_and(|e| e.contains("nothing to sample from")), "{d}");
+
+    ui(&mut app, json!({"undo": true})).unwrap();
+    let revived = settle(&mut app, |d| d["previewReady"] == json!(true) && d["previewError"].is_null() && d["previewRevision"].as_u64().unwrap() > revision);
+    assert_eq!(revived["sampledProxyPixels"].as_u64(), Some(samples), "{revived}");
+}
+
+/// A fill the engine refuses reaches the workspace as the held OK's `Err`: the engine's reason shows, no history
+/// step is added, and once the lock is lifted OK fills once and closes. A layer locked while the workspace is open
+/// refuses every output there (#20831). The refused fill leaves the settings of the last fill that ran for an empty
+/// recorded step (#14254).
+#[test]
+fn a_failed_ok_keeps_the_workspace_open() {
+    let mut app = app_with_selection();
+    let layer = app.session.active().unwrap().active_layer.unwrap();
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"output": "current"})).unwrap();
+    let last_fill = json!({"output": "duplicate"});
+    app.session.edit_prefs(|p| p.dialogs.insert(photoz_engine::atn_cmds::CAF_WORKSPACE_PREFS.into(), last_fill.clone()));
+    let steps = app.session.active().unwrap().history.past_len();
+    app.session.execute("layer.setProps", json!({"locks": {"pixels": true}})).unwrap();
+    let steps = app.session.active().unwrap().history.past_len().max(steps);
+    ui(&mut app, json!({"apply": true})).unwrap();
+    assert!(facts(&app)["error"].as_str().is_some_and(|e| e.contains("locked")), "a refused Apply reports in the panel: {}", facts(&app));
+    assert_eq!(recorded_settings(&app), last_fill, "a refused Apply remembers nothing");
+    app.caf.as_mut().unwrap().error = None;
+    app.ui.status_error = false;
+    let refusal = ui(&mut app, json!({"commit": true})).unwrap_err();
+    assert!(refusal.contains("locked"), "the refused OK replies with the engine's reason: {refusal}");
+    assert!(app.caf.is_some(), "OK keeps the workspace open when the fill fails");
+    assert!(facts(&app)["error"].as_str().is_some_and(|e| e.contains("locked")), "{}", facts(&app));
+    assert!(app.ui.status_error);
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps, "a refused fill adds no step");
+    assert_eq!(recorded_settings(&app), last_fill, "a refused OK remembers nothing");
+    app.session.execute("layer.setProps", json!({"locks": {"pixels": false}})).unwrap();
+    let steps = app.session.active().unwrap().history.past_len().max(steps);
+    let layers = app.session.active().unwrap().doc.layers.len();
+    ui(&mut app, json!({"commit": true})).unwrap();
+    close_all(&mut app);
+    assert!(app.caf.is_none(), "OK closes once the fill runs");
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), layers, "Current Layer adds none");
+    let after = px(&app, layer, 50, 40);
+    assert!(after[0] < 0.9 && after[1] > 0.1 && after[3] > 0.99, "Current Layer fills the layer itself: {after:?}");
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps + 1, "and fills once");
+}
+
+/// Undo or Redo of a sampling stroke changes what OK would fill, so it clears the error a failed OK left, as a new
+/// stroke does; otherwise the stale error would stay drawn over the recovered preview.
+#[test]
+fn undo_and_redo_of_a_stroke_clear_a_failed_oks_error() {
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"output": "current"})).unwrap();
+    ui(&mut app, json!({"stroke": {"points": [[20.0, 20.0], [60.0, 20.0]], "size": 10}})).unwrap();
+    app.session.execute("layer.setProps", json!({"locks": {"pixels": true}})).unwrap();
+    assert!(ui(&mut app, json!({"commit": true})).is_err(), "the engine refuses the locked layer");
+    assert!(facts(&app)["error"].is_string(), "the failed OK reports in the panel");
+    ui(&mut app, json!({"undo": true})).unwrap();
+    assert!(facts(&app)["error"].is_null(), "Undo of the stroke clears it");
+    assert!(ui(&mut app, json!({"commit": true})).is_err(), "the engine refuses the locked layer again");
+    assert!(facts(&app)["error"].is_string());
+    ui(&mut app, json!({"redo": true})).unwrap();
+    assert!(facts(&app)["error"].is_null(), "Redo of the stroke clears it too");
+}
+
+/// The preview picture's pixel at document point `(x, y)`.
+fn preview_pixel(app: &PhotozApp, x: i32, y: i32) -> egui::Color32 {
+    let mut out = egui::ColorImage::new([1, 1], vec![egui::Color32::TRANSPARENT]);
+    app.caf.as_ref().unwrap().picture.read(PixelRect::new(x, y, x + 1, y + 1), 1, &mut out);
+    out.pixels[0]
+}
+
+/// Whether the workspace's image shows the red blemish.
+fn image_shows_blemish(app: &PhotozApp) -> bool {
+    let mut out = egui::ColorImage::new([1, 1], vec![egui::Color32::TRANSPARENT]);
+    let source = app.framework.dialogs.get_by_id::<Hosted>(app.caf.as_ref().unwrap().id).unwrap().source().clone();
+    source.image().read(PixelRect::new(50, 40, 51, 41), 1, &mut out);
+    let p = out.pixels[0];
+    p.r() > 200 && p.g() < 60
+}
+
+/// The preview is what Apply writes. The workspace's image is the document, not the layer alone, so after Apply to
+/// a new layer it shows the fill.
+#[test]
+fn apply_writes_the_preview_and_stays_open_and_cancel_keeps_what_was_applied() {
+    let mut app = app_with_selection();
+    let layer = app.session.active().unwrap().active_layer.unwrap();
+    open(&mut app).unwrap();
+    assert!(image_shows_blemish(&app), "the blemish shows before the fill");
+    let before = facts(&app)["previewRevision"].as_u64().unwrap();
+    ui(&mut app, json!({"output": "new", "colorAdaptation": "none"})).unwrap();
+    settle(&mut app, |d| d["previewRevision"].as_u64().unwrap() > before && d["previewError"].is_null());
+    let shown = preview_pixel(&app, 50, 40);
+    ui(&mut app, json!({"apply": true})).unwrap();
+    assert!(app.caf.is_some(), "Apply keeps the workspace open");
+    let top = app.session.active().unwrap().active_layer.unwrap();
+    assert_ne!(top, layer);
+    assert_eq!(px(&app, layer, 50, 40)[0], 1.0, "the original layer keeps its blemish");
+    let after = px(&app, top, 50, 40);
+    assert!(after[0] < 0.9 || after[1] > 0.1, "the blemish is filled: {after:?}");
+    assert!(after[3] > 0.99, "the new layer holds the fill: {after:?}");
+    let differs = [shown.r(), shown.g(), shown.b()].iter().zip(&after).any(|(s, a)| (f32::from(*s) / 255.0 - a).abs() >= 0.01);
+    assert!(!differs, "preview {shown:?} vs {after:?}");
+    assert!(!image_shows_blemish(&app), "the fill on the new layer shows");
+    let steps = app.session.active().unwrap().history.past_len();
+    ui(&mut app, json!({"cancel": true})).unwrap();
+    close_all(&mut app);
+    assert!(app.caf.is_none() && !app.dialog_open());
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps, "Cancel keeps the applied fill");
+}
+
+/// A fill keeps its settings where an empty recorded step reads them (#14254), as the workspace's own store is out of
+/// the engine's reach. The workspace Apply left open fills again, with the settings as they are then.
+#[test]
+fn apply_keeps_the_settings_for_an_empty_recorded_step() {
+    let mut app = app_with_selection();
+    assert_eq!(recorded_settings(&app), json!({}), "a new profile has no settings yet");
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"output": "current", "colorAdaptation": "none", "rotation": "low", "mirror": true})).unwrap();
+    ui(&mut app, json!({"apply": true})).unwrap();
+    let after_apply = recorded_settings(&app);
+    assert_eq!(after_apply["output"], "current");
+    assert_eq!(after_apply["colorAdaptation"], "none");
+    assert_eq!(after_apply["rotationAdaptation"], "low");
+    assert_eq!(after_apply["mirror"], true);
+    let keys: Vec<&str> = after_apply.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys.len(), 7, "only the seven recorded settings: {keys:?}");
+    let layers = app.session.active().unwrap().doc.layers.len();
+    ui(&mut app, json!({"output": "duplicate"})).unwrap();
+    ui(&mut app, json!({"commit": true})).unwrap();
+    close_all(&mut app);
+    assert!(app.caf.is_none(), "OK fills after an Apply");
+    assert_eq!(app.session.active().unwrap().doc.layers.len(), layers + 1, "Duplicate Layer adds one");
+    assert_eq!(recorded_settings(&app)["output"], "duplicate", "OK remembers too");
+}
+
+/// A background fill (the desktop app) remembers its settings once its job is applied; a job that fails or is
+/// cancelled leaves the last remembered ones (#14254).
+#[test]
+fn a_background_fill_remembers_its_settings_only_when_its_job_is_applied() {
+    use photoz_engine::jobs::{JobEvent, JobId, JobOutcome};
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    app.background_jobs = true;
+    let last_fill = json!({"output": "duplicate"});
+    app.session.edit_prefs(|p| p.dialogs.insert(photoz_engine::atn_cmds::CAF_WORKSPACE_PREFS.into(), last_fill.clone()));
+    ui(&mut app, json!({"output": "current", "colorAdaptation": "none"})).unwrap();
+    let id = app.caf.as_ref().unwrap().id;
+    let command = app.framework.dialogs.get_by_id::<Hosted>(id).unwrap().workspace().command();
+    super::lifecycle::apply(&mut app, &command).unwrap();
+    assert_eq!(recorded_settings(&app), last_fill, "the last fill's settings stay while the fill runs");
+    assert_eq!(app.jobs.caf_settings.len(), 1, "the fill runs as a background job");
+    let ctx = ctx(&app);
+    // No deadline of its own: a loaded runner can take over a minute for the fill, and the test runner's
+    // timeout catches a job that never ends.
+    while app.session.has_jobs() {
+        crate::jobs_ui::tick(&mut app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let applied = recorded_settings(&app);
+    assert_eq!((&applied["output"], &applied["colorAdaptation"]), (&json!("current"), &json!("none")), "the applied fill remembers its settings");
+    assert!(app.jobs.caf_settings.is_empty());
+    for outcome in [JobOutcome::Failed("refused".into()), JobOutcome::Cancelled] {
+        let job = JobId(u64::MAX);
+        app.jobs.caf_settings.push((job, json!({"output": "duplicate"})));
+        let event = JobEvent { id: job, command: CMD.into(), label: String::new(), document: None, outcome: outcome.clone(), error: None };
+        crate::caf_ui::on_job_event(&mut app, &event);
+        assert_eq!(recorded_settings(&app), applied, "{outcome:?} remembers nothing");
+        assert!(app.jobs.caf_settings.is_empty(), "{outcome:?} ends the wait");
+    }
+}
+
+/// Settings the workspace closed with but never filled are not carried to an empty recorded step: only a fill that ran
+/// sets what it plays with. A profile from an earlier version kept the settings only in the workspace's own memory, so
+/// its first start carries those forward (#14254).
+#[test]
+fn settings_closed_without_a_fill_are_carried_forward_only_from_an_earlier_versions_profile() {
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"output": "current", "rotation": "medium"})).unwrap();
+    ui(&mut app, json!({"cancel": true})).unwrap();
+    close_all(&mut app);
+    let mut prefs = app.session.prefs().clone();
+    assert_eq!(recorded_settings(&restart(prefs.clone())), json!({}), "no fill has run");
+    // That version moved the engine's copy into the workspace's memory and kept none.
+    prefs.dialogs.remove(photoz_engine::atn_cmds::CAF_WORKSPACE_PREFS);
+    let carried = recorded_settings(&restart(prefs));
+    assert_eq!((&carried["output"], &carried["rotationAdaptation"]), (&json!("current"), &json!("medium")), "{carried}");
+}
+
+/// After a confirmed Custom fill an empty recorded step stops and says why, instead of filling from another area: the
+/// workspace remembers Custom but not its painted area (Custom reopens empty), so the step has none (#14254).
+#[test]
+fn an_empty_recorded_step_after_a_custom_fill_stops_and_says_why() {
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"sampling": "custom", "output": "current"})).unwrap();
+    ui(&mut app, json!({"stroke": {"points": [[20.0, 60.0], [60.0, 60.0]], "size": 8}})).unwrap();
+    ui(&mut app, json!({"commit": true})).unwrap();
+    close_all(&mut app);
+    let remembered = app.session.prefs().dialogs.get(photoz_engine::atn_cmds::CAF_WORKSPACE_PREFS).cloned().unwrap();
+    assert_eq!(remembered["sampling"], "custom", "the confirmed fill remembers Custom: {remembered}");
+    let revision = app.session.active().unwrap().revision;
+    let result = play_empty_step(&mut app);
+    assert_eq!(result["ran"], 0, "{result}");
+    let error = result["failed"]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("Custom sampling area isn't remembered"), "{result}");
+    // The status bar shows the shell's translatable copy of the message, not the engine's parameter error.
+    crate::actions::report_play(&mut app, &result);
+    let status = &app.ui.status;
+    assert!(status.contains(photoz_engine::atn_cmds::CAF_CUSTOM_AREA_NOT_REMEMBERED) && !status.contains("invalid parameters"), "{status}");
+    assert_eq!(app.session.active().unwrap().revision, revision, "the document is unchanged");
+    assert_eq!(app.session.prefs().dialogs.get(photoz_engine::atn_cmds::CAF_WORKSPACE_PREFS), Some(&remembered), "playing remembers nothing");
+}
+
+/// A new app over the saved preferences `prefs`, moved as startup does.
+fn restart(prefs: photoz_engine::prefs::Preferences) -> Box<PhotozApp> {
+    let mut restarted = PhotozApp::new(photoz_engine::Session::new(), Default::default());
+    restarted.session.edit_prefs(|p| *p = prefs);
+    restarted.framework.move_memories(&mut restarted.session);
+    restarted
+}
+
+/// Plays an action of one empty recorded Content-Aware Fill step and returns what `actions.play` answers.
+fn play_empty_step(app: &mut PhotozApp) -> Value {
+    use craft_psd::atn::{AtnAction, AtnEvent, AtnFile, AtnItem};
+    use craft_psd::descriptor::{Descriptor, UnicodeString};
+    let item = AtnItem {
+        event: AtnEvent::name("cafWorkspace"),
+        dictionary: b"Content-Aware Fill".to_vec(),
+        descriptor: Some(Descriptor::new("null")),
+        ..Default::default()
+    };
+    let file = AtnFile {
+        name: UnicodeString::new_nul("S"),
+        actions: vec![AtnAction { name: UnicodeString::new_nul("A"), items: vec![item], ..Default::default() }],
+        ..Default::default()
+    };
+    let imported = photoz_engine::atn_cmds::import(&craft_psd::atn::write(&file).unwrap()).unwrap();
+    app.session.actions_mut().list.push(imported.actions.into_iter().next().unwrap()).unwrap();
+    app.session.execute("actions.play", json!({"action": 0})).unwrap()
+}
+
+/// The engine's sampling area over the plan's rectangle (what the fill samples) and its fill area.
+fn engine_source(app: &PhotozApp) -> (Rect, Vec<bool>, Vec<bool>) {
+    let c = app.caf.as_ref().unwrap();
+    let id = c.id;
+    let command = app.framework.dialogs.get_by_id::<Hosted>(id).unwrap().workspace().command();
+    let plan = photoz_engine::edit_menu_cmds::content_aware_plan(&c.doc, c.layer, &plan_params(&command, c.layer), CMD).unwrap();
+    (plan.rect, plan.source, plan.hole)
+}
+
+/// Each stroke is painted into the proxy once, over its own pixels, and the overlay is exactly what the engine
+/// samples (at one proxy px per document px). A second `take` in the same frame applies nothing again.
+#[test]
+fn strokes_are_painted_once_and_the_overlay_is_the_engines_sampling_area() {
+    use craft::imaging::ui::fill::SamplingStroke as Stroke;
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"sampling": "rectangular"})).unwrap();
+    for i in 0..20u32 {
+        // Lines across the document, most subtracting, every fifth adding.
+        let y = 2.0 + f64::from(i) * 4.0;
+        let pts: Vec<[f64; 2]> = (0..50).map(|j| [f64::from(j) * 2.0 + f64::from(i % 3), y + f64::from(j % 2)]).collect();
+        let mode = if i % 5 == 0 { EditMode::Add } else { EditMode::Subtract };
+        hosted(&mut app).workspace_mut().perform(FillOp::Stroke(Stroke::new(mode, f64::from(6 + (i % 4) * 3), pts))).unwrap();
+    }
+    pass(&mut app);
+    // Painting a stroke again would leave the mask as it is, so it is inverted for the second `take`.
+    let once = app.caf.as_ref().unwrap().mask.clone();
+    let inverted: Vec<bool> = once.iter().map(|m| !m).collect();
+    app.caf.as_mut().unwrap().mask = inverted.clone();
+    let ctx = ctx(&app);
+    take(&mut app, &ctx);
+    assert!(app.caf.as_ref().unwrap().mask == inverted, "a second pass of the frame applies nothing again");
+    app.caf.as_mut().unwrap().mask = once;
+    let c = app.caf.as_ref().unwrap();
+    assert_eq!((c.k, c.known.strokes.len()), (1, 20));
+    let (rect, source, hole) = engine_source(&app);
+    let c = app.caf.as_ref().unwrap();
+    assert_eq!(rect, c.canvas, "Rectangular's window is the whole canvas");
+    let differ = (0..source.len()).filter(|&i| (c.mask[i] && !c.hole_px[i]) != (source[i] && !hole[i])).count();
+    assert_eq!(differ, 0, "proxy pixels that differ from the engine's sampling area");
+    assert!(sampled(&app) > 500, "the adding strokes bring back some of the area");
+}
+
+/// Transparent samples are left out of the sampled area the workspace reports, so what the user sees
+/// as sampled matches the pixels the engine's fill can actually use (#15005).
+#[test]
+fn transparent_samples_are_excluded_from_the_sampled_area() {
+    let mut app = PhotozApp::new(photoz_engine::Session::new(), Default::default());
+    app.session.execute("file.new", json!({"width": 100, "height": 80, "depth": 8})).unwrap();
+    app.session.execute("layer.new.layer", json!({})).unwrap();
+    app.session
+        .edit("paint", |doc, active| {
+            // Opaque on the left, transparent on the right: half the sampling area is unusable.
+            doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap().fill_rect(Rect::new(0, 0, 50, 80), &[0.2, 0.6, 0.4, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+    app.session.execute("select.rect", json!({"x": 20, "y": 35, "width": 10, "height": 10})).unwrap();
+    app.sync_views();
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"sampling": "rectangular"})).unwrap();
+
+    let (rect, source, hole) = engine_source(&app);
+    let c = app.caf.as_ref().unwrap();
+    assert_eq!(rect, c.canvas, "Rectangular's window is the whole canvas");
+    assert_eq!(c.k, 1, "one proxy px per document px, so the planes line up with the engine's source");
+    // The eligible-aware sampled area is exactly the set of pixels the engine samples from.
+    let differ = (0..source.len()).filter(|&i| (c.mask[i] && !c.hole_px[i] && c.base.eligible_px[i]) != (source[i] && !hole[i])).count();
+    assert_eq!(differ, 0, "the reported sampled area drops the transparent pixels the engine drops");
+    // Without the transparency exclusion the count would also claim the transparent right half.
+    let naive = (0..source.len()).filter(|&i| c.mask[i] && !c.hole_px[i]).count();
+    let eligible = sampled(&app) as usize;
+    assert!(eligible > 0, "the opaque half is still sampled");
+    assert!(eligible < naive, "transparent samples are counted out ({eligible} eligible of {naive} selected)");
+}
+
+/// `edit.contentAwareFill {"ui": …}` addresses the workspace: with it closed that is an error, not a fill with the
+/// default settings (an agent polling the state after an Esc used to add a fill per poll).
+#[test]
+fn ui_params_with_the_workspace_closed_are_an_error_not_a_fill() {
+    let mut app = app_with_selection();
+    let ctx = ctx(&app);
+    let steps = app.session.active().unwrap().history.past_len();
+    for request in [json!({}), json!({"cancel": true}), json!({"sampling": "rectangular"})] {
+        let r = workspace_ui(&mut app, &ctx, CMD, &request);
+        assert!(r.as_ref().is_err_and(|e| e.contains("not open")), "{r:?}");
+    }
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps, "nothing was filled");
+    assert!(!app.dialog_open() && app.caf.is_none());
+}
+
+/// The preview texture fits the device: a plan rectangle wider than the texture limit is box-averaged to fit, and
+/// is still drawn over the plan's rectangle.
+#[test]
+fn the_preview_texture_respects_the_device_limit() {
+    let mut app = PhotozApp::new(photoz_engine::Session::new(), Default::default());
+    app.session.execute("file.new", json!({"width": 2200, "height": 40, "depth": 8})).unwrap();
+    app.session.execute("layer.new.layer", json!({})).unwrap();
+    app.session
+        .edit("paint", |doc, active| {
+            let s = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();
+            s.fill_rect(Rect::new(0, 0, 2200, 40), &[0.2, 0.6, 0.4, 1.0]);
+            s.fill_rect(Rect::new(1090, 10, 1110, 30), &[1.0, 0.0, 0.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+    app.session.execute("select.rect", json!({"x": 1090, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.sync_views();
+    open(&mut app).unwrap();
+    // Custom sampling with a stroke across the whole width: the plan's rectangle is 2200 px wide.
+    {
+        use craft::imaging::ui::fill::{SamplingMode, SamplingStroke as Stroke};
+        let ws = hosted(&mut app).workspace_mut();
+        ws.perform(FillOp::Sampling(SamplingMode::Custom)).unwrap();
+        ws.perform(FillOp::Stroke(Stroke::new(EditMode::Add, 8.0, vec![[0.0, 5.0], [2200.0, 5.0]]))).unwrap();
+    }
+    let c = app.caf.as_ref().unwrap();
+    let command = app.framework.dialogs.get_by_id::<Hosted>(c.id).unwrap().workspace().command();
+    let params = plan_params(&command, c.layer);
+    for (limit, want) in [(2048usize, 1100usize), (4096, 2200)] {
+        let (rect, img, factor) = compute_preview(&c.doc, c.layer, &params, &photoz_raster::Interrupt::NONE, limit).unwrap();
+        assert_eq!((rect.width(), img.size[0]), (2200, want), "limit {limit}");
+        assert_eq!(factor as usize, 2200 / want);
+        assert!(img.size.iter().all(|s| *s <= limit), "limit {limit}: {:?}", img.size);
+        let (sum, n) = img.pixels.iter().fold((0u32, 0u32), |(s, n), p| (s + u32::from(p.g()), n + 1));
+        assert!(sum / n > 100, "limit {limit}: the reduced preview keeps the image ({})", sum / n);
+    }
+}
+
+/// A preview that fails stands for that request: the error is reported and the same preview is not started
+/// again on every pass.
+#[test]
+fn a_failing_preview_is_reported_once_not_restarted() {
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    settle(&mut app, |d| d["previewReady"] == json!(true));
+    // The selection goes away under the workspace: there is nothing to fill.
+    app.session.execute("select.deselect", json!({})).unwrap();
+    // The replan refuses the empty selection before a new preview request exists, and says so as the panel's error.
+    let d = settle(&mut app, |d| d["error"].as_str().is_some_and(|e| e.contains("selection")));
+    let runs = d["previewRuns"].as_u64().unwrap();
+    for _ in 0..3 {
+        pass(&mut app);
+        craft::ui::runtime::pending::finish_jobs(&ctx(&app), std::time::Duration::from_secs(30));
+    }
+    assert_eq!(facts(&app)["previewRuns"].as_u64(), Some(runs), "the failed request is not started again");
+}
+
+/// The overlay colour swatch opens a colour picker child over the workspace, and the picker's OK reaches the
+/// workspace without losing its strokes.
+#[test]
+fn keys_wait_while_the_overlay_colour_picker_is_open() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"sampling": "rectangular"})).unwrap();
+    ui(&mut app, json!({"stroke": {"points": [[20.0, 20.0], [80.0, 20.0]], "size": 10}})).unwrap();
+    let less = sampled(&app);
+    let app_ctx = ctx(&app);
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context(app_ctx).build_ui_state(
+        |ui, app: &mut Box<PhotozApp>| {
+            app.framework.dialogs.run(ui);
+            let ctx = ui.ctx().clone();
+            take(app, &ctx);
+        },
+        app,
+    );
+    h.run_steps(4);
+    // The Sampling Area Overlay section starts closed; its swatch is named "Color".
+    h.query_all_by_label("Sampling Area Overlay").next().expect("the section header").click();
+    h.run_steps(4);
+    h.get_by_label("Color").click();
+    h.run_steps(4);
+    assert!(crate::color_picker_ui::top(h.state()).is_some(), "the swatch opened the colour picker over the workspace");
+    let picker = crate::color_picker_ui::top(h.state()).expect("the colour picker is open");
+    crate::color_picker_ui::testing::set_color(h.state_mut(), picker, "#0000ff");
+    crate::dialogs::testing::confirm(h.state_mut(), picker).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().caf.as_ref().map(|_| sampled(h.state())), Some(less), "the strokes survive the picker");
+    let c = h.state().caf.as_ref().unwrap();
+    let settings = h.state().framework.dialogs.get_by_id::<Hosted>(c.id).unwrap().workspace().settings().clone();
+    assert_eq!(settings.color, [0, 0, 255]);
+}
+
+/// Runs passes until a preview job started after `runs` has finished and `done` holds of the facts.
+fn settle_after(app: &mut PhotozApp, runs: u64, done: impl Fn(&Value) -> bool) -> Value {
+    settle(app, |d| d["previewRuns"].as_u64().unwrap() > runs && done(d))
+}
+
+fn runs(app: &PhotozApp) -> u64 {
+    facts(app)["previewRuns"].as_u64().unwrap()
+}
+
+fn hint(d: &Value) -> bool {
+    d["previewHint"] == json!(CUSTOM_HINT)
+}
+
+/// The texts the last frame painted.
+fn painted(app: &PhotozApp) -> Vec<String> {
+    app.canvas_tools.frames.as_ref().map(|f| f.texts().iter().map(|t| t.text.clone()).collect()).unwrap_or_default()
+}
+
+/// Picking Custom before anything is painted is how Photoshop starts it: the preview shows the image unfilled and a
+/// hint to paint with the Sampling Brush, not the fill's "custom sampling needs `area`…" refusal (#10621), and the
+/// framework draws no red "Preview failed" notice over it (FredApps on #10624). An erasing stroke paints nothing in an
+/// empty area: still the hint. The first added stroke previews the fill, and erasing all of it brings the hint back.
+#[test]
+fn custom_sampling_with_nothing_painted_hints_instead_of_failing() {
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    settle(&mut app, |d| d["previewReady"] == json!(true));
+    let before = runs(&app);
+    ui(&mut app, json!({"sampling": "custom"})).unwrap();
+    let d = settle_after(&mut app, before, hint);
+    assert!(d["previewError"].is_null() && d["error"].is_null(), "{d}");
+    assert_eq!(d["previewReady"], json!(false), "the image shows unfilled, not the earlier fill: {d}");
+    pass(&mut app);
+    let texts = painted(&app);
+    assert!(texts.iter().any(|t| t.contains("Sampling")), "the workspace is on screen: {texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("Preview failed")), "no failed-preview notice: {texts:?}");
+    let before = runs(&app);
+    ui(&mut app, json!({"stroke": {"points": [[20.0, 60.0]], "size": 8, "alt": true}})).unwrap();
+    let d = settle_after(&mut app, before, |_| true);
+    assert!(hint(&d) && d["previewError"].is_null(), "{d}");
+    ui(&mut app, json!({"stroke": {"points": [[20.0, 60.0], [60.0, 60.0]], "size": 8}})).unwrap();
+    let d = settle(&mut app, |d| d["previewReady"] == json!(true));
+    assert!(d["previewHint"].is_null() && d["previewError"].is_null(), "the fill previews: {d}");
+    ui(&mut app, json!({"stroke": {"points": [[20.0, 60.0], [60.0, 60.0]], "size": 8, "alt": true}})).unwrap();
+    let d = settle(&mut app, hint);
+    assert!(d["previewError"].is_null() && d["previewReady"] == json!(false), "the image shows unfilled again: {d}");
+    assert_eq!(ui(&mut app, json!({"commit": true})).unwrap_err(), format!("`commit`: {CUSTOM_HINT}"), "OK answers with the hint");
+}
+
+/// Apply and OK with nothing to sample in Custom put the hint in the status bar in the UI's language, not in the
+/// error colour, and an earlier Apply's error gives way to it (#10621).
+#[test]
+fn custom_apply_and_ok_with_nothing_painted_show_the_translated_hint_not_an_error() {
+    let ja = crate::i18n::Lang::from_code("ja").unwrap();
+    // The catalogs live in craft-i18n: the hint shows in Japanese once it is translated there, and in English until
+    // then; either way it is the hint, not an error.
+    let hint = crate::i18n::tr(ja, CUSTOM_HINT).to_string();
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"sampling": "custom"})).unwrap();
+    let steps = app.session.active().unwrap().history.past_len();
+    for ok in [false, true] {
+        app.caf.as_mut().unwrap().error = Some("an earlier Apply's error".into());
+        app.ui.status_error = true;
+        let what = if ok { "OK" } else { "Apply" };
+        let request = if ok { json!({"commit": true}) } else { json!({"apply": true}) };
+        let _ = crate::i18n::with_language(ja, || ui(&mut app, request));
+        close_all(&mut app);
+        assert!(app.caf.is_some(), "{what} keeps the workspace open");
+        assert!(facts(&app)["error"].is_null(), "{what}: no panel error: {}", facts(&app));
+        assert_eq!(app.ui.status, hint, "{what}");
+        assert!(!app.ui.status_error, "{what}: not an error");
+    }
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps, "nothing was filled");
+}
+
+/// Custom's hint follows the fill area as well as the strokes: Contract uncovers a stroke and takes the hint away, and
+/// undoing it covers the stroke and brings the hint back, without anything being painted again. A lasso over a stroke
+/// beside the area brings it back too.
+#[test]
+fn custom_hint_follows_fill_area_changes_under_the_strokes() {
+    let mut app = app_with_selection();
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"sampling": "custom"})).unwrap();
+    settle(&mut app, hint);
+    // A wide stroke centred in the fill area (45..55 by 35..45), its brush (radius 3, about 47..53 by 35.5..44.5) a
+    // pixel inside it on every side, samples nothing. Contract 3 (area 48..52 by 38..42) leaves its centre line inside
+    // but uncovers its brush edge.
+    let before = runs(&app);
+    ui(&mut app, json!({"stroke": {"points": [[50.0, 38.5], [50.0, 41.5]], "size": 6}})).unwrap();
+    let d = settle_after(&mut app, before, |_| true);
+    assert!(hint(&d) && d["previewError"].is_null(), "{d}");
+    ui(&mut app, json!({"contract": 3})).unwrap();
+    let d = settle(&mut app, |d| !hint(d) && d["previewReady"] == json!(true));
+    assert!(d["error"].is_null() && d["previewError"].is_null(), "contracted off the stroke's brush edge: {d}");
+    assert_eq!(d["fillArea"].as_u64(), Some(16), "3 px off each side of 10: {d}");
+    ui(&mut app, json!({"undo": true})).unwrap();
+    let d = settle(&mut app, hint);
+    assert_eq!(d["strokes"].as_u64(), Some(1), "the stroke is kept: {d}");
+    ui(&mut app, json!({"stroke": {"points": [[57.0, 38.0], [57.0, 42.0]], "size": 2}})).unwrap();
+    let d = settle(&mut app, |d| !hint(d) && d["previewReady"] == json!(true));
+    assert!(d["previewError"].is_null(), "the stroke beside the area previews: {d}");
+    ui(&mut app, json!({"lasso": {"op": "add", "points": [[55.0, 35.0], [59.0, 35.0], [59.0, 45.0], [55.0, 45.0]]}})).unwrap();
+    let d = settle(&mut app, hint);
+    assert!(d["strokes"] == json!(2) && d["previewError"].is_null(), "both strokes are kept: {d}");
+}
+
+/// Custom's "nothing to sample" follows what the fill samples, the full-resolution area, not the proxy (2 document px
+/// per proxy px here): a 1 px stroke on the fill area's left edge keeps a column outside it that the proxy, sampling
+/// every other column, doesn't see, and one just past the canvas's right edge marks the proxy's last column (half of
+/// it off the canvas) while the fill has nothing there.
+#[test]
+fn custom_hint_follows_the_full_resolution_area_not_the_proxy() {
+    let mut app = PhotozApp::new(photoz_engine::Session::new(), Default::default());
+    app.session.execute("file.new", json!({"width": 2201, "height": 40, "depth": 8})).unwrap();
+    app.session.execute("layer.new.layer", json!({})).unwrap();
+    app.session
+        .edit("paint", |doc, active| {
+            let s = doc.layer_mut(active.unwrap()).unwrap().surface_mut().unwrap();
+            s.fill_rect(Rect::new(0, 0, 2201, 40), &[0.2, 0.6, 0.4, 1.0]);
+            s.fill_rect(Rect::new(1091, 10, 1111, 30), &[1.0, 0.0, 0.0, 1.0]);
+            Ok(())
+        })
+        .unwrap();
+    app.session.execute("select.rect", json!({"x": 1091, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.sync_views();
+    open(&mut app).unwrap();
+    assert_eq!(app.caf.as_ref().unwrap().k, 2);
+    ui(&mut app, json!({"sampling": "custom"})).unwrap();
+    settle(&mut app, hint);
+    let steps = app.session.active().unwrap().history.past_len();
+    // Column 1090 is sampled; the proxy's column 545 (document column 1091) is in the fill area.
+    ui(&mut app, json!({"stroke": {"points": [[1091.0, 15.0], [1091.0, 25.0]], "size": 1}})).unwrap();
+    let d = settle(&mut app, |d| !hint(d));
+    assert_eq!(d["sampledProxyPixels"].as_u64(), Some(0), "{d}");
+    let (_, source, hole) = engine_source(&app);
+    assert!(source.iter().zip(&hole).any(|(s, h)| *s && !*h), "the fill samples column 1090");
+    ui(&mut app, json!({"apply": true})).unwrap();
+    assert_eq!(app.session.active().unwrap().history.past_len(), steps + 1, "Apply fills");
+    // Past the canvas: the stroke marks nothing and the fill samples nothing.
+    ui(&mut app, json!({"cancel": true})).unwrap();
+    close_all(&mut app);
+    open(&mut app).unwrap();
+    ui(&mut app, json!({"sampling": "custom"})).unwrap();
+    let before = runs(&app);
+    ui(&mut app, json!({"stroke": {"points": [[2202.0, 5.0], [2202.0, 35.0]], "size": 1}})).unwrap();
+    let d = settle_after(&mut app, before, |_| true);
+    assert_eq!(d["sampledProxyPixels"].as_u64(), Some(0), "a stroke past the canvas marks no pixel of the proxy: {d}");
+    assert!(hint(&d), "{d}");
+    assert_eq!(ui(&mut app, json!({"commit": true})).unwrap_err(), format!("`commit`: {CUSTOM_HINT}"), "OK answers with the hint");
+}

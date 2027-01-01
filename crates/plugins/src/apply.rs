@@ -70,6 +70,9 @@ fn read_clamped(s: &Surface, rect: Rect, extent: Rect) -> Vec<f32> {
     out
 }
 
+/// Most bands one run is split into.
+const MAX_BANDS: u64 = 1 << 16;
+
 impl Plugin {
     /// The rectangle a run writes: the layer's content (grown by the plug-in's overlap) or the
     /// canvas, limited to the selection's bounds.
@@ -113,6 +116,13 @@ impl Plugin {
         }
         let mut bands = Vec::new();
         let (t0, t1) = (TileCoord::containing(area.x0, area.y0), TileCoord::containing(area.x1 - 1, area.y1 - 1));
+        // Counted before any is made: a few distant tiles make `area` a grid of millions of
+        // bands, each a call into the plug-in, planned before the deadline starts.
+        let columns = (i64::from(t1.tx) - i64::from(t0.tx) + 1).max(0) as u64;
+        let rows = (i64::from(t1.ty) - i64::from(t0.ty) + 1).max(0) as u64;
+        if columns.div_ceil(across as u64).saturating_mul(rows) > MAX_BANDS {
+            return Err(Error::Limit(format!("more than {MAX_BANDS} bands (the layer's content is spread too widely)")));
+        }
         for ty in t0.ty..=t1.ty {
             let mut tx = t0.tx;
             while tx <= t1.tx {
@@ -130,9 +140,10 @@ impl Plugin {
             }
             r
         };
-        // A few bands at a time (one per worker), so peak memory stays near one band per thread.
+        // A few bands at a time: one per worker, and no more instances than the run's memory
+        // budget holds at their cap, so peak memory stays bounded however many cores run (#8603).
         #[cfg(not(target_arch = "wasm32"))]
-        let group = rayon::current_num_threads().max(1);
+        let group = self.limits().parallel_bands(rayon::current_num_threads());
         #[cfg(target_arch = "wasm32")]
         let group = 1;
         for chunk in bands.chunks(group) {
@@ -144,9 +155,7 @@ impl Plugin {
             #[cfg(target_arch = "wasm32")]
             let results: Vec<Result<Surface>> = chunk.iter().map(run).collect();
             for r in results {
-                for (c, t) in r?.tiles() {
-                    out.tile_mut(*c).bytes_mut().copy_from_slice(t.bytes());
-                }
+                merge_band(&mut out, surface, &r?);
             }
         }
         out.prune();
@@ -200,12 +209,30 @@ impl Plugin {
                         v = v.clamp(0.0, 1.0);
                     }
                     if let Some(d) = out.get_mut(di + ch) {
-                        *d = o + (v - o) * k;
+                        // As a built-in edit mixes through the selection (#9483).
+                        *d = o * (1.0 - k) + v * k;
                     }
                 }
             }
         }
         Ok(out)
+    }
+}
+
+/// Copies the tiles of one band's `result` into `out` (a clone of `source`). A result tile that is
+/// only the default pixel where `source` had no tile reads the same as an absent tile, so it is
+/// not stored: a few distant tiles make a band grid across the whole gap, and keeping every empty
+/// result tile until the final prune would hold the whole grid in memory at once.
+fn merge_band(out: &mut Surface, source: &Surface, result: &Surface) {
+    // What `prune` keeps is what holds a pixel other than the default; tiles share their bytes
+    // with `result`, so the pruned copy costs one map.
+    let mut kept = result.clone();
+    kept.prune();
+    for (c, t) in result.tiles() {
+        if source.tile(*c).is_none() && kept.tile(*c).is_none() {
+            continue;
+        }
+        out.tile_mut(*c).bytes_mut().copy_from_slice(&t.bytes());
     }
 }
 
@@ -215,7 +242,7 @@ fn encode_band(surface: &Surface, band: Rect, data: &[f32]) -> Surface {
     let mut s = Surface::with_default(surface.format(), &surface.default_pixel());
     for c in band.tiles() {
         if let Some(t) = surface.tile(c) {
-            s.tile_mut(c).bytes_mut().copy_from_slice(t.bytes());
+            s.tile_mut(c).bytes_mut().copy_from_slice(&t.bytes());
         } else {
             s.tile_mut(c);
         }
@@ -232,4 +259,42 @@ struct BandCtx<'a> {
     fmt: PixelFormat,
     ov: i32,
     params: Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rgba() -> PixelFormat {
+        PixelFormat::new(ColorMode::Rgb, SampleType::U8, true)
+    }
+
+    /// A band result holds every tile of its band, empty ones included; only those that carry
+    /// pixels, or replace a tile of the source, reach the output.
+    #[test]
+    fn empty_result_tiles_are_not_kept() {
+        let mut source = Surface::new(rgba());
+        source.write_region(Rect::new(0, 0, 4, 4), &[1.0; 4 * 4 * 4]);
+        let far = TILE_SIZE * 40;
+        let mut result = Surface::new(rgba());
+        for c in Rect::new(0, 0, far + 1, 1).tiles() {
+            result.tile_mut(c);
+        }
+        let mut out = source.clone();
+        merge_band(&mut out, &source, &result);
+        assert_eq!(out.tiles().count(), 1, "the empty tiles between were not stored");
+        // The source tile the filter cleared is overwritten, not skipped.
+        assert!(out.tile(TileCoord::containing(0, 0)).is_some_and(|t| t.bytes().iter().all(|b| *b == 0)));
+    }
+
+    /// A tile the filter filled is stored even where the source had none.
+    #[test]
+    fn generated_pixels_are_kept() {
+        let source = Surface::new(rgba());
+        let mut result = Surface::new(rgba());
+        result.write_region(Rect::new(0, 0, 2, 2), &[1.0; 2 * 2 * 4]);
+        let mut out = source.clone();
+        merge_band(&mut out, &source, &result);
+        assert_eq!(out.tiles().count(), 1);
+    }
 }
